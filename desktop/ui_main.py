@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -76,6 +77,7 @@ from backend.state_store import (
 from backend.torrent_manager import (
     extract_info_hash_from_magnet,
     extract_info_hash_from_torrent_bytes,
+    inspect_torrent_files,
 )
 from desktop.icons import svg_icon, svg_pixmap
 from desktop.mpv_controller import MpvController
@@ -643,6 +645,14 @@ QToolTip {
 """
 
 
+_MENU_QSS = (
+    "QMenu { background: #14161a; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.16); padding: 4px; }"
+    "QMenu::item { padding: 6px 18px 6px 12px; border-radius: 4px; }"
+    "QMenu::item:selected { background: rgba(56,189,248,0.25); color: #ffffff; }"
+    "QMenu::separator { height: 1px; background: rgba(255,255,255,0.10); margin: 4px 8px; }"
+)
+
+
 class HistoryItemWidget(QWidget):
     """Карточка недавнего просмотра на стартовом экране."""
 
@@ -652,14 +662,22 @@ class HistoryItemWidget(QWidget):
         title: str,
         subtitle: str,
         progress_pct: int,
+        is_completed: bool = False,
+        tooltip_title: str = "",
+        on_open=None,
+        on_menu=None,
+        on_select=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setStyleSheet("background: transparent;")
-        _make_mouse_transparent(self)
+        self._on_open = on_open
+        self._on_menu = on_menu
+        self._on_select = on_select
+        self._pressed_left = False
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(12, 10, 14, 10)
+        row.setContentsMargins(12, 10, 12, 10)
         row.setSpacing(12)
 
         badge_icon_name = {
@@ -667,15 +685,20 @@ class HistoryItemWidget(QWidget):
             "magnet": "magnet",
             "local": "folder_video",
         }.get(kind, "folder_video")
+        kind_tooltip = {
+            "torrent_file": "Торрент-файл",
+            "magnet": "Magnet-ссылка",
+            "local": "Локальное видео",
+        }.get(kind, "Видео")
 
         icon_box = QLabel()
         icon_box.setFixedSize(34, 34)
         icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_box.setPixmap(svg_pixmap(badge_icon_name, size=17, color="#d4d8e0"))
+        icon_box.setToolTip(kind_tooltip)
         icon_box.setStyleSheet(
             "background: rgba(255,255,255,0.06); border-radius: 6px; border: 1px solid rgba(255,255,255,0.10);"
         )
-        _make_mouse_transparent(icon_box)
         row.addWidget(icon_box)
 
         col = QVBoxLayout()
@@ -684,15 +707,43 @@ class HistoryItemWidget(QWidget):
 
         lbl_title = ElidedLabel(title, elide_mode=Qt.TextElideMode.ElideMiddle)
         lbl_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #f2f4f8;")
+        if tooltip_title:
+            lbl_title.setToolTip(tooltip_title)
         _make_mouse_transparent(lbl_title)
         col.addWidget(lbl_title)
 
+        sub_row = QHBoxLayout()
+        sub_row.setContentsMargins(0, 0, 0, 0)
+        sub_row.setSpacing(8)
         lbl_sub = ElidedLabel(subtitle, elide_mode=Qt.TextElideMode.ElideRight)
         lbl_sub.setStyleSheet("font-size: 11px; color: #8f96a3;")
         _make_mouse_transparent(lbl_sub)
-        col.addWidget(lbl_sub)
+        sub_row.addWidget(lbl_sub, 1)
 
-        if progress_pct > 0:
+        if is_completed:
+            done_badge = QFrame()
+            done_badge.setStyleSheet(
+                "QFrame { background: rgba(52,211,153,0.14); border: 1px solid rgba(52,211,153,0.35);"
+                " border-radius: 5px; }"
+            )
+            db_l = QHBoxLayout(done_badge)
+            db_l.setContentsMargins(6, 1, 7, 1)
+            db_l.setSpacing(4)
+            db_ico = QLabel()
+            db_ico.setPixmap(svg_pixmap("check", size=11, color="#6ee7b7"))
+            db_ico.setStyleSheet("border: none; background: transparent;")
+            db_txt = QLabel("Просмотрено")
+            db_txt.setStyleSheet("font-size: 10px; font-weight: 600; color: #6ee7b7; border: none; background: transparent;")
+            db_l.addWidget(db_ico)
+            db_l.addWidget(db_txt)
+            _make_mouse_transparent(done_badge)
+            _make_mouse_transparent(db_ico)
+            _make_mouse_transparent(db_txt)
+            sub_row.addWidget(done_badge, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        col.addLayout(sub_row)
+
+        if not is_completed and progress_pct > 0:
             bar = QProgressBar()
             bar.setObjectName("cardProg")
             bar.setRange(0, 100)
@@ -703,15 +754,170 @@ class HistoryItemWidget(QWidget):
 
         row.addLayout(col, 1)
 
-        play_hint = QLabel()
-        play_hint.setFixedSize(28, 28)
-        play_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        play_hint.setPixmap(svg_pixmap("play", size=13, color="#f2f4f8"))
-        play_hint.setStyleSheet(
-            "background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.10); border-radius: 6px;"
-        )
-        _make_mouse_transparent(play_hint)
-        row.addWidget(play_hint)
+        self.btn_more = QPushButton("")
+        self.btn_more.setObjectName("iconBtn")
+        self.btn_more.setFixedSize(28, 28)
+        self.btn_more.setIcon(svg_icon("more", size=15, color="#94a3b8", active_color="#ffffff"))
+        self.btn_more.setIconSize(QSize(15, 15))
+        self.btn_more.setToolTip("Действия")
+        self.btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_more.clicked.connect(self._emit_more_menu)
+        row.addWidget(self.btn_more, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def _emit_more_menu(self) -> None:
+        if self._on_select is not None:
+            self._on_select()
+        if self._on_menu is not None:
+            pos = self.btn_more.mapToGlobal(QPoint(0, self.btn_more.height() + 2))
+            self._on_menu(pos)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._on_select is not None:
+            self._on_select()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed_left = True
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton and self._on_menu is not None:
+            self._on_menu(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed_left:
+            self._pressed_left = False
+            if self.rect().contains(event.position().toPoint()) and self._on_open is not None:
+                self._on_open()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class EpisodePickerDialog(QDialog):
+    """Диалог выбора файла/серии перед входом в плеер для многотомных раздач."""
+
+    def __init__(
+        self,
+        title: str,
+        episodes: list[dict[str, Any]],
+        store,
+        info_hash: str | None = None,
+        default_file_index: int | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._episodes = list(episodes)
+        self._selected_ep: dict[str, Any] | None = None
+        self.setWindowTitle("Выбор файла для просмотра")
+        self.setMinimumSize(560, 440)
+        self.resize(620, 500)
+        self.setStyleSheet(APP_QSS)
+        _enable_windows_dark_titlebar(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 16)
+        layout.setSpacing(12)
+
+        total_size = sum(int(ep.get("size") or 0) for ep in self._episodes)
+        hdr = ElidedLabel(title or "Раздача", elide_mode=Qt.TextElideMode.ElideMiddle)
+        hdr.setStyleSheet("font-size: 16px; font-weight: 700; color: #f2f4f8;")
+        sub = QLabel(f"{len(self._episodes)} видеофайлов  •  {format_bytes(total_size)}")
+        sub.setStyleSheet("font-size: 12px; color: #8f96a3;")
+        layout.addWidget(hdr)
+        layout.addWidget(sub)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Поиск по названию файла…")
+        self.search_input.textChanged.connect(self._apply_filter)
+        self.search_input.setVisible(len(self._episodes) >= 6)
+        layout.addWidget(self.search_input)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setObjectName("historyList")
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.list_widget.itemDoubleClicked.connect(self._accept_selected)
+        layout.addWidget(self.list_widget, 1)
+
+        default_row = 0
+        for idx, ep in enumerate(self._episodes):
+            f_idx = int(ep["file_index"])
+            rel = str(ep.get("rel_path") or ep.get("name") or f"file_{f_idx}")
+            display_name = rel if "/" in rel else str(ep.get("name") or rel)
+            size_txt = format_bytes(int(ep.get("size") or 0))
+            status_txt = ""
+            if info_hash and store is not None:
+                ep_prog = store.get_episode_progress(info_hash, f_idx)
+                if ep_prog:
+                    pos_v = ep_prog.get("position_sec")
+                    dur_v = ep_prog.get("duration_sec")
+                    if ep_prog.get("completed") or is_position_completed(pos_v, dur_v):
+                        status_txt = "Просмотрено"
+                    elif pos_v and float(pos_v) >= 5.0:
+                        status_txt = f"Продолжить с {format_time(float(pos_v))}"
+
+            meta_parts = [p for p in (size_txt, status_txt) if p]
+            line = f"{idx + 1}. {display_name}  —  {'  •  '.join(meta_parts)}"
+            li = QListWidgetItem(line)
+            li.setSizeHint(QSize(0, 40))
+            li.setToolTip(display_name)
+            li.setData(Qt.ItemDataRole.UserRole, ep)
+            self.list_widget.addItem(li)
+            if default_file_index is not None and f_idx == int(default_file_index):
+                default_row = idx
+
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(default_row)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        btn_cancel = QPushButton("Отмена")
+        btn_cancel.setMinimumHeight(36)
+        btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cancel.clicked.connect(self.reject)
+        btn_play = QPushButton("Смотреть")
+        btn_play.setObjectName("primaryBtn")
+        btn_play.setIcon(svg_icon("play", size=14, color="#0d0e11", active_color="#000000"))
+        btn_play.setIconSize(QSize(14, 14))
+        btn_play.setMinimumHeight(36)
+        btn_play.setDefault(True)
+        btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_play.clicked.connect(self._accept_selected)
+        footer.addWidget(btn_cancel)
+        footer.addWidget(btn_play)
+        layout.addLayout(footer)
+
+    def _apply_filter(self, query: str) -> None:
+        q = (query or "").strip().lower()
+        first_visible = -1
+        for i in range(self.list_widget.count()):
+            item = self.list_widget.item(i)
+            ep = item.data(Qt.ItemDataRole.UserRole) or {}
+            hay = f"{ep.get('rel_path', '')} {ep.get('name', '')}".lower()
+            visible = (not q) or (q in hay)
+            item.setHidden(not visible)
+            if visible and first_visible < 0:
+                first_visible = i
+        cur = self.list_widget.currentItem()
+        if (cur is None or cur.isHidden()) and first_visible >= 0:
+            self.list_widget.setCurrentRow(first_visible)
+
+    def _accept_selected(self) -> None:
+        cur = self.list_widget.currentItem()
+        if cur is not None and not cur.isHidden():
+            self._selected_ep = cur.data(Qt.ItemDataRole.UserRole)
+            self.accept()
+
+    def selected_file_index(self) -> int | None:
+        if not self._selected_ep:
+            return None
+        return int(self._selected_ep["file_index"])
+
+    def selected_episode_index(self) -> int | None:
+        if not self._selected_ep:
+            return None
+        return int(self._selected_ep["index"])
 
 
 class EpisodeItemWidget(QWidget):
@@ -1708,6 +1914,8 @@ class MainWindow(QMainWindow):
         self._restore_maximized = bool(saved_settings.get("window_maximized", False))
         self._url_fetch_seq = 0
         self._input_feedback_is_error = False
+        self._force_start_from_zero = False
+        self._pending_magnet_pick: dict[str, Any] | None = None
         self._saved_volume = max(0.0, min(130.0, float(saved_settings.get("volume", 100.0) or 100.0)))
         self._saved_muted = bool(saved_settings.get("muted", False))
         self._always_on_top = False
@@ -1960,6 +2168,34 @@ class MainWindow(QMainWindow):
         self.active_session_card.hide()
         layout.addWidget(self.active_session_card)
 
+        # Карточка ожидания метаданных magnet на стартовом экране
+        self.magnet_wait_card = QFrame()
+        self.magnet_wait_card.setObjectName("sectionCard")
+        mw_l = QHBoxLayout(self.magnet_wait_card)
+        mw_l.setContentsMargins(14, 10, 14, 10)
+        mw_l.setSpacing(10)
+        mw_txt = QVBoxLayout()
+        mw_txt.setSpacing(2)
+        self.lbl_magnet_wait_title = ElidedLabel("Получение метаданных magnet…", elide_mode=Qt.TextElideMode.ElideMiddle)
+        self.lbl_magnet_wait_title.setStyleSheet(
+            "font-size: 13px; font-weight: 600; color: #f2f4f8; border: none; background: transparent;"
+        )
+        self.lbl_magnet_wait_meta = QLabel("Поиск пиров…")
+        self.lbl_magnet_wait_meta.setStyleSheet(
+            "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
+        )
+        mw_txt.addWidget(self.lbl_magnet_wait_title)
+        mw_txt.addWidget(self.lbl_magnet_wait_meta)
+        btn_cancel_mw = QPushButton("Отмена")
+        btn_cancel_mw.setObjectName("dangerBtn")
+        btn_cancel_mw.setMinimumHeight(32)
+        btn_cancel_mw.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cancel_mw.clicked.connect(lambda: self._cancel_pending_magnet_pick(stop_torrent=True))
+        mw_l.addLayout(mw_txt, 1)
+        mw_l.addWidget(btn_cancel_mw)
+        self.magnet_wait_card.hide()
+        layout.addWidget(self.magnet_wait_card)
+
         # Секция «Продолжить просмотр»
         self.history_section = QWidget()
         hs_l = QVBoxLayout(self.history_section)
@@ -1992,6 +2228,62 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.history_section, 1)
 
+        # Заглушка пустой истории
+        self.history_empty_card = QFrame()
+        self.history_empty_card.setObjectName("sectionCard")
+        he_l = QVBoxLayout(self.history_empty_card)
+        he_l.setContentsMargins(24, 28, 24, 28)
+        he_l.setSpacing(8)
+        he_ico = QLabel()
+        he_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        he_ico.setPixmap(svg_pixmap("folder_video", size=34, color="#64748b"))
+        he_ico.setStyleSheet("border: none; background: transparent;")
+        he_title = QLabel("История просмотров пока пуста")
+        he_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        he_title.setStyleSheet("font-size: 14px; font-weight: 600; color: #e2e8f0; border: none; background: transparent;")
+        he_sub = QLabel(
+            "Вставьте magnet-ссылку, откройте .torrent или перетащите видеофайл —\n"
+            "здесь появятся ваши недавние просмотры."
+        )
+        he_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        he_sub.setStyleSheet("font-size: 12px; color: #8f96a3; border: none; background: transparent;")
+        he_l.addWidget(he_ico)
+        he_l.addWidget(he_title)
+        he_l.addWidget(he_sub)
+        self.history_empty_card.hide()
+        layout.addWidget(self.history_empty_card, 0)
+
+        layout.addStretch(0)
+
+        # Футер стартового экрана: папка загрузок + свободное место
+        self.start_footer = QFrame()
+        self.start_footer.setStyleSheet(
+            "QFrame { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08);"
+            " border-radius: 8px; }"
+        )
+        sf_l = QHBoxLayout(self.start_footer)
+        sf_l.setContentsMargins(12, 8, 10, 8)
+        sf_l.setSpacing(10)
+        sf_ico = QLabel()
+        sf_ico.setPixmap(svg_pixmap("folder_open", size=14, color="#8f96a3"))
+        sf_ico.setStyleSheet("border: none; background: transparent;")
+        self.lbl_footer_dir = ElidedLabel("", elide_mode=Qt.TextElideMode.ElideMiddle)
+        self.lbl_footer_dir.setStyleSheet("font-size: 11px; color: #94a3b8; border: none; background: transparent;")
+        self.lbl_footer_free = QLabel("")
+        self.lbl_footer_free.setStyleSheet("font-size: 11px; font-weight: 600; color: #cbd5e1; border: none; background: transparent;")
+        btn_open_dl = QPushButton("Открыть папку")
+        btn_open_dl.setMinimumHeight(28)
+        btn_open_dl.setIcon(svg_icon("folder_open", size=13, color="#cbd5e1", active_color="#ffffff"))
+        btn_open_dl.setIconSize(QSize(13, 13))
+        btn_open_dl.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_open_dl.clicked.connect(self._open_download_dir)
+        sf_l.addWidget(sf_ico)
+        sf_l.addWidget(self.lbl_footer_dir, 1)
+        sf_l.addWidget(self.lbl_footer_free)
+        sf_l.addWidget(btn_open_dl)
+        layout.addWidget(self.start_footer)
+        self._refresh_start_footer()
+
         center_row = QHBoxLayout()
         center_row.addStretch(1)
         center_row.addWidget(content_wrap, 10)
@@ -1999,6 +2291,31 @@ class MainWindow(QMainWindow):
         outer.addLayout(center_row, 1)
 
         self.stack.addWidget(page)
+
+        # Визуальный оверлей перетаскивания (Drag & Drop)
+        self.dnd_overlay = QFrame(self)
+        self.dnd_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.dnd_overlay.setStyleSheet(
+            "QFrame { background: rgba(10, 13, 20, 218);"
+            " border: 2px dashed rgba(56, 189, 248, 0.85); border-radius: 12px; }"
+        )
+        dnd_l = QVBoxLayout(self.dnd_overlay)
+        dnd_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dnd_l.setSpacing(10)
+        dnd_ico = QLabel()
+        dnd_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dnd_ico.setPixmap(svg_pixmap("file_torrent", size=44, color="#38bdf8"))
+        dnd_ico.setStyleSheet("border: none; background: transparent;")
+        dnd_lbl = QLabel("Отпустите файл или ссылку для открытия")
+        dnd_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dnd_lbl.setStyleSheet("font-size: 18px; font-weight: 700; color: #f2f4f8; border: none; background: transparent;")
+        dnd_sub = QLabel("Поддерживаются magnet:, .torrent, видеофайлы, папки и субтитры (.srt / .ass / .vtt)")
+        dnd_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dnd_sub.setStyleSheet("font-size: 12px; color: #94a3b8; border: none; background: transparent;")
+        dnd_l.addWidget(dnd_ico)
+        dnd_l.addWidget(dnd_lbl)
+        dnd_l.addWidget(dnd_sub)
+        self.dnd_overlay.hide()
 
     def _wire_signals(self) -> None:
         self.mpv.positionChanged.connect(self._on_position)
@@ -2080,6 +2397,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if hasattr(self, "dnd_overlay"):
+            self.dnd_overlay.setGeometry(self.rect().adjusted(8, 8, -8, -8))
         self._sync_hud_geometry()
 
     def changeEvent(self, event) -> None:
@@ -2356,62 +2675,206 @@ class MainWindow(QMainWindow):
             self._remember_open_dir(path)
             self.open_local_video(Path(path))
 
-    def open_magnet(self, magnet: str, preferred_file_index: int | None = None) -> None:
+    def _open_download_dir(self) -> None:
+        dl_dir = self.backend.store.get_download_dir()
+        try:
+            dl_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        _reveal_in_explorer(dl_dir)
+
+    def _refresh_start_footer(self) -> None:
+        if not hasattr(self, "lbl_footer_dir") or not hasattr(self, "lbl_footer_free"):
+            return
+        dl_dir = self.backend.store.get_download_dir()
+        self.lbl_footer_dir.setText(f"Загрузки: {dl_dir}")
+        try:
+            usage = shutil.disk_usage(dl_dir if dl_dir.exists() else dl_dir.parent)
+            free_bytes = int(usage.free)
+            free_gb = free_bytes / (1024 ** 3)
+            self.lbl_footer_free.setText(f"Свободно: {format_bytes(free_bytes)}")
+            if free_gb < 5:
+                col = "#fb7185"
+            elif free_gb < 15:
+                col = "#fbbf24"
+            else:
+                col = "#cbd5e1"
+            self.lbl_footer_free.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {col}; border: none; background: transparent;"
+            )
+        except OSError:
+            self.lbl_footer_free.setText("")
+
+    def _cancel_pending_magnet_pick(self, stop_torrent: bool = True) -> None:
+        self._pending_magnet_pick = None
+        if hasattr(self, "magnet_wait_card"):
+            self.magnet_wait_card.hide()
+        if stop_torrent and self._source_kind == "torrent":
+            self._stop_active_session(save_progress=False)
+
+    def _finish_pending_magnet_pick(self, st: dict[str, Any]) -> None:
+        pending = self._pending_magnet_pick
+        self._pending_magnet_pick = None
+        if hasattr(self, "magnet_wait_card"):
+            self.magnet_wait_card.hide()
+        if not pending:
+            return
+        eps = st.get("episodes") or []
+        if not eps:
+            self._stop_active_session(save_progress=False)
+            self._show_open_error("В magnet-раздаче не найдено видеофайлов", inline=True)
+            return
+        chosen_ep_idx = 0
+        if len(eps) > 1:
+            dlg = EpisodePickerDialog(
+                title=str(st.get("name") or "Magnet-раздача"),
+                episodes=eps,
+                store=self.backend.store,
+                info_hash=st.get("info_hash"),
+                default_file_index=pending.get("default_fi"),
+                parent=self,
+            )
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                self._stop_active_session(save_progress=False)
+                return
+            sel_ep = dlg.selected_episode_index()
+            chosen_ep_idx = int(sel_ep) if sel_ep is not None else 0
+
+        self._force_start_from_zero = bool(pending.get("start_from_zero"))
+        ih = st.get("info_hash") or pending.get("info_hash")
+        if ih:
+            self._info_hash = ih
+            self.backend.store.update_progress(
+                ih,
+                st.get("name") or "Magnet-раздача",
+                magnet_or_source=pending["magnet"],
+                source_kind="magnet",
+            )
+        self.backend.torrent.select_episode(chosen_ep_idx)
         self.ensure_mpv_started()
+        self._enter_player_mode()
+
+    def open_magnet(
+        self,
+        magnet: str,
+        preferred_file_index: int | None = None,
+        force_picker: bool = False,
+        start_from_zero: bool = False,
+    ) -> None:
         self._save_progress()
         self._cancel_next_ep()
-        self._source_kind = "torrent"
         self._audio_wish = None
         self._sub_wish = None
         self._reset_playback_state()
-        self._enter_player_mode()
-        self.hud.buffer_badge.setText("Поиск пиров и метаданных...")
-        self.hud.buffer_badge.show()
+        self._source_kind = "torrent"
         try:
             magnet_clean = magnet.strip()
             ih_hint = extract_info_hash_from_magnet(magnet_clean)
-            if preferred_file_index is None and ih_hint:
+            saved_fi: int | None = None
+            if ih_hint:
                 saved = self.backend.store.get_progress(ih_hint)
                 if saved and saved.get("episode_file_index") is not None:
-                    preferred_file_index = int(saved["episode_file_index"])
+                    saved_fi = int(saved["episode_file_index"])
+            if not force_picker and preferred_file_index is None and saved_fi is not None:
+                preferred_file_index = saved_fi
+
+            # Если серия уже известна и диалог не запрошен явно — входим в плеер сразу
+            if preferred_file_index is not None and not force_picker:
+                self._force_start_from_zero = bool(start_from_zero)
+                self.ensure_mpv_started()
+                self._enter_player_mode()
+                self.hud.buffer_badge.setText("Поиск пиров и метаданных...")
+                self.hud.buffer_badge.show()
+                st = self.backend.call_async(
+                    self.backend.torrent.add_magnet(
+                        magnet_clean, preferred_file_index=preferred_file_index, auto_select=True
+                    )
+                )
+                self._info_hash = st.get("info_hash")
+                if self._info_hash:
+                    self.backend.store.update_progress(
+                        self._info_hash,
+                        st.get("name") or "Magnet-раздача",
+                        magnet_or_source=magnet_clean,
+                        source_kind="magnet",
+                    )
+                return
+
+            # Для новой magnet-ссылки (или force_picker) ждём метаданные на стартовом экране
             st = self.backend.call_async(
-                self.backend.torrent.add_magnet(magnet_clean, preferred_file_index=preferred_file_index)
+                self.backend.torrent.add_magnet(magnet_clean, preferred_file_index=None, auto_select=False)
             )
             self._info_hash = st.get("info_hash")
-            if self._info_hash:
-                self.backend.store.update_progress(
-                    self._info_hash,
-                    st.get("name") or "Magnet-раздача",
-                    magnet_or_source=magnet_clean,
-                    source_kind="magnet",
-                )
+            self._pending_magnet_pick = {
+                "magnet": magnet_clean,
+                "info_hash": self._info_hash,
+                "force_picker": force_picker,
+                "start_from_zero": start_from_zero,
+                "default_fi": saved_fi,
+            }
+            if st.get("has_metadata"):
+                self._finish_pending_magnet_pick(st)
+                return
+            self.lbl_magnet_wait_title.setText(st.get("name") or "Получение метаданных magnet…")
+            self.lbl_magnet_wait_meta.setText(
+                f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
+            )
+            self.magnet_wait_card.show()
         except Exception as exc:
+            self._pending_magnet_pick = None
+            self.magnet_wait_card.hide()
             self.hud.buffer_badge.hide()
             self._source_kind = ""
             self.go_home()
             self._show_open_error(str(exc), inline=True)
 
-    def open_torrent_file(self, path: Path, preferred_file_index: int | None = None) -> None:
-        self.ensure_mpv_started()
-        self._save_progress()
-        self._cancel_next_ep()
-        self._source_kind = "torrent"
-        self._audio_wish = None
-        self._sub_wish = None
-        self._reset_playback_state()
-        self._enter_player_mode()
-        self.hud.buffer_badge.setText(f"Открытие {path.name}...")
-        self.hud.buffer_badge.show()
+    def open_torrent_file(
+        self,
+        path: Path,
+        preferred_file_index: int | None = None,
+        force_picker: bool = False,
+        start_from_zero: bool = False,
+    ) -> None:
         try:
             raw = path.read_bytes()
-            ih_hint = extract_info_hash_from_torrent_bytes(raw)
+            meta = inspect_torrent_files(raw)
+            ih_hint = (meta or {}).get("info_hash") or extract_info_hash_from_torrent_bytes(raw)
+            saved_fi: int | None = None
+            if ih_hint:
+                saved = self.backend.store.get_progress(ih_hint)
+                if saved and saved.get("episode_file_index") is not None:
+                    saved_fi = int(saved["episode_file_index"])
+            if preferred_file_index is None and not force_picker and saved_fi is not None:
+                preferred_file_index = saved_fi
+
+            if meta and len(meta.get("episodes") or []) > 1 and (force_picker or preferred_file_index is None):
+                dlg = EpisodePickerDialog(
+                    title=str(meta.get("name") or path.name),
+                    episodes=meta["episodes"],
+                    store=self.backend.store,
+                    info_hash=ih_hint,
+                    default_file_index=saved_fi,
+                    parent=self,
+                )
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                preferred_file_index = dlg.selected_file_index()
+
+            self._force_start_from_zero = bool(start_from_zero)
+            self.ensure_mpv_started()
+            self._save_progress()
+            self._cancel_next_ep()
+            self._source_kind = "torrent"
+            self._audio_wish = None
+            self._sub_wish = None
+            self._reset_playback_state()
+            self._enter_player_mode()
+            self.hud.buffer_badge.setText(f"Открытие {path.name}...")
+            self.hud.buffer_badge.show()
+
             saved_copy: Path | None = None
             if ih_hint:
                 saved_copy = self.backend.store.save_torrent_copy(ih_hint, raw)
-                if preferred_file_index is None:
-                    saved = self.backend.store.get_progress(ih_hint)
-                    if saved and saved.get("episode_file_index") is not None:
-                        preferred_file_index = int(saved["episode_file_index"])
             st = self.backend.call_async(
                 self.backend.torrent.add_torrent_bytes(
                     raw,
@@ -2439,7 +2902,7 @@ class MainWindow(QMainWindow):
             self.go_home()
             self._show_open_error(str(exc), inline=True)
 
-    def open_local_video(self, path: Path, build_playlist: bool = True) -> None:
+    def open_local_video(self, path: Path, build_playlist: bool = True, start_from_zero: bool = False) -> None:
         self.ensure_mpv_started()
         self._save_progress()
         self._cancel_next_ep()
@@ -2457,11 +2920,12 @@ class MainWindow(QMainWindow):
         if saved:
             self._audio_wish = saved.get("audio_wish")
             self._sub_wish = saved.get("sub_wish")
-            resume_sec = compute_resume_position(
-                saved.get("position_sec"),
-                saved.get("duration_sec"),
-                bool(saved.get("completed", False)),
-            )
+            if not start_from_zero:
+                resume_sec = compute_resume_position(
+                    saved.get("position_sec"),
+                    saved.get("duration_sec"),
+                    bool(saved.get("completed", False)),
+                )
         self.backend.store.update_progress(
             info_hash=self._source_key,
             name=resolved.name,
@@ -2594,6 +3058,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(0)
         self._refresh_history()
         self._refresh_active_session_banner()
+        self._refresh_start_footer()
         self.start_magnet_input.setFocus()
 
     def _refresh_active_session_banner(self) -> None:
@@ -2894,7 +3359,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_history(self) -> None:
         self.history_list.clear()
-        count = 0
+        entries: list[dict[str, Any]] = []
         for item in self.backend.store.get_history():
             kind = str(item.get("source_kind") or "")
             src = str(item.get("magnet_or_source") or "")
@@ -2921,16 +3386,20 @@ class MainWindow(QMainWindow):
             else:
                 continue
 
-            title = str(item.get("name") or ih)
+            raw_title = str(item.get("name") or ih)
+            display_title = raw_title
+            if kind == "local" and Path(raw_title).suffix.lower() in VIDEO_EXTS:
+                display_title = Path(raw_title).stem
+
             ep_name = str(item["episode_name"]) if item.get("episode_name") and kind != "local" else ""
             pos_val = item.get("position_sec")
             dur_val = item.get("duration_sec")
             is_done = bool(item.get("completed") or is_position_completed(pos_val, dur_val))
+            has_resume = bool((not is_done) and pos_val and float(pos_val) >= 5.0)
             progress_pct = 0
             if is_done:
-                pos_txt = "Просмотрено"
-                progress_pct = 100
-            elif pos_val and float(pos_val) >= 5.0:
+                pos_txt = ""
+            elif has_resume:
                 p_f = float(pos_val)
                 if dur_val and float(dur_val) > 0:
                     d_f = float(dur_val)
@@ -2943,45 +3412,98 @@ class MainWindow(QMainWindow):
 
             sub_parts = [p for p in (ep_name, pos_txt) if p]
             subtitle = "  •  ".join(sub_parts)
-            plain_label = f"{title} — {subtitle}" if subtitle else title
+            entries.append(
+                {
+                    "item": item,
+                    "kind": kind,
+                    "raw_title": raw_title,
+                    "display_title": display_title,
+                    "subtitle": subtitle,
+                    "is_done": is_done,
+                    "has_resume": has_resume,
+                    "progress_pct": progress_pct,
+                    "resolved_torrent": resolved_torrent,
+                }
+            )
+
+        # Незавершённые записи показываем выше просмотренных
+        entries.sort(key=lambda e: (1 if e["is_done"] else 0, -float(e["item"].get("updated_at") or 0)))
+
+        for ent in entries:
+            item = ent["item"]
+            kind = ent["kind"]
+            display_title = ent["display_title"]
+            subtitle = ent["subtitle"]
+            is_done = ent["is_done"]
+            progress_pct = ent["progress_pct"]
+            plain_label = f"{display_title} — {subtitle}" if subtitle else display_title
 
             li = QListWidgetItem(plain_label)
-            li.setSizeHint(QSize(0, 68 if progress_pct > 0 else 60))
+            li.setSizeHint(QSize(0, 68 if (not is_done and progress_pct > 0) else 62))
             payload = dict(item)
             payload["_resolved_kind"] = kind
-            if resolved_torrent is not None:
-                payload["_resolved_torrent_path"] = str(resolved_torrent)
+            payload["_is_done"] = is_done
+            payload["_has_resume"] = ent["has_resume"]
+            if ent["resolved_torrent"] is not None:
+                payload["_resolved_torrent_path"] = str(ent["resolved_torrent"])
             li.setData(Qt.ItemDataRole.UserRole, payload)
             self.history_list.addItem(li)
 
-            card = HistoryItemWidget(kind=kind, title=title, subtitle=subtitle, progress_pct=progress_pct)
+            card = HistoryItemWidget(
+                kind=kind,
+                title=display_title,
+                subtitle=subtitle,
+                progress_pct=progress_pct,
+                is_completed=is_done,
+                tooltip_title=ent["raw_title"],
+                on_select=lambda _li=li: self.history_list.setCurrentItem(_li),
+                on_open=lambda _li=li: self._on_history_clicked(_li),
+                on_menu=lambda gpos, _li=li: self._open_history_menu(_li, gpos),
+            )
             self.history_list.setItemWidget(li, card)
-            count += 1
 
+        count = len(entries)
         if hasattr(self, "history_section"):
             self.history_section.setVisible(count > 0)
+        if hasattr(self, "history_empty_card"):
+            self.history_empty_card.setVisible(count == 0)
         if hasattr(self, "history_count_lbl"):
             self.history_count_lbl.setText(str(count))
 
-    def _on_history_clicked(self, item: QListWidgetItem) -> None:
+    def _on_history_clicked(
+        self,
+        item: QListWidgetItem,
+        force_picker: bool = False,
+        start_from_zero: bool = False,
+    ) -> None:
         data = item.data(Qt.ItemDataRole.UserRole)
         if not data:
             return
         kind = data.get("_resolved_kind")
         ep_fi = data.get("episode_file_index")
-        pref_fi = int(ep_fi) if ep_fi is not None else None
+        pref_fi = None if force_picker else (int(ep_fi) if ep_fi is not None else None)
         if kind == "magnet" and data.get("magnet_or_source"):
-            self.open_magnet(data["magnet_or_source"], pref_fi)
+            self.open_magnet(
+                data["magnet_or_source"],
+                pref_fi,
+                force_picker=force_picker,
+                start_from_zero=start_from_zero,
+            )
         elif kind == "torrent_file":
             tpath = data.get("_resolved_torrent_path")
             if tpath and Path(tpath).is_file():
-                self.open_torrent_file(Path(tpath), preferred_file_index=pref_fi)
+                self.open_torrent_file(
+                    Path(tpath),
+                    preferred_file_index=pref_fi,
+                    force_picker=force_picker,
+                    start_from_zero=start_from_zero,
+                )
             else:
                 QMessageBox.warning(self, "Файл не найден", "Сохранённый .torrent-файл не найден.")
         elif kind == "local" and data.get("magnet_or_source"):
             lpath = Path(data["magnet_or_source"])
             if lpath.is_file():
-                self.open_local_video(lpath)
+                self.open_local_video(lpath, start_from_zero=start_from_zero)
             else:
                 QMessageBox.warning(self, "Файл не найден", f"Видеофайл не найден:\n{lpath}")
 
@@ -3023,28 +3545,29 @@ class MainWindow(QMainWindow):
         self._refresh_history()
         self._refresh_active_session_banner()
 
-    def _on_history_context_menu(self, pos: QPoint) -> None:
-        item = self.history_list.itemAt(pos)
-        if item is None:
-            return
+    def _open_history_menu(self, item: QListWidgetItem, global_pos: QPoint) -> None:
         data = item.data(Qt.ItemDataRole.UserRole) or {}
         ih = str(data.get("info_hash") or "")
         kind = data.get("_resolved_kind")
+        is_done = bool(data.get("_is_done"))
+        has_resume = bool(data.get("_has_resume"))
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background: #14161a; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.16); padding: 4px; }"
-            "QMenu::item { padding: 6px 14px; border-radius: 4px; }"
-            "QMenu::item:selected { background: rgba(56,189,248,0.25); color: #ffffff; }"
-        )
-        act_open = menu.addAction("Открыть")
+        menu.setStyleSheet(_MENU_QSS)
+        act_open = menu.addAction("Продолжить" if has_resume else "Открыть")
+        act_restart = menu.addAction("Смотреть сначала") if (has_resume or is_done) else None
+        act_pick_ep = menu.addAction("Выбрать серию…") if kind in ("magnet", "torrent_file") else None
         act_reveal = menu.addAction("Показать в Проводнике")
         menu.addSeparator()
         act_remove = menu.addAction("Удалить из истории")
         act_remove_files = menu.addAction("Удалить из истории и с диска") if kind in ("magnet", "torrent_file") else None
 
-        chosen = menu.exec(self.history_list.mapToGlobal(pos))
+        chosen = menu.exec(global_pos)
         if chosen is act_open:
             self._on_history_clicked(item)
+        elif act_restart is not None and chosen is act_restart:
+            self._on_history_clicked(item, start_from_zero=True)
+        elif act_pick_ep is not None and chosen is act_pick_ep:
+            self._on_history_clicked(item, force_picker=True)
         elif chosen is act_reveal:
             target_p = None
             if kind == "local" and data.get("magnet_or_source"):
@@ -3060,10 +3583,29 @@ class MainWindow(QMainWindow):
         elif act_remove_files is not None and chosen is act_remove_files and ih:
             self._remove_history_item(data, delete_files=True)
 
+    def _on_history_context_menu(self, pos: QPoint) -> None:
+        item = self.history_list.itemAt(pos)
+        if item is None:
+            return
+        self._open_history_menu(item, self.history_list.mapToGlobal(pos))
+
     # --- Опрос торрента ---
 
     def _poll_torrent_status(self) -> None:
         if self._mode == "start":
+            if self._pending_magnet_pick is not None:
+                st = self.backend.torrent.get_status()
+                if st.get("state") == "error" or st.get("error"):
+                    err_msg = st.get("error") or "Не удалось получить метаданные"
+                    self._cancel_pending_magnet_pick(stop_torrent=True)
+                    self._show_open_error(str(err_msg), inline=True)
+                elif st.get("has_metadata"):
+                    self._finish_pending_magnet_pick(st)
+                else:
+                    self.lbl_magnet_wait_meta.setText(
+                        f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
+                    )
+                return
             self._refresh_active_session_banner()
             return
         if self._mode != "player" or self._source_kind != "torrent":
@@ -3138,7 +3680,9 @@ class MainWindow(QMainWindow):
 
             saved_ep = self.backend.store.get_episode_progress(ih, int(f_idx))
             resume_sec = 0.0
-            if saved_ep:
+            if self._force_start_from_zero:
+                self._force_start_from_zero = False
+            elif saved_ep:
                 resume_sec = compute_resume_position(
                     saved_ep.get("position_sec"),
                     saved_ep.get("duration_sec"),
@@ -3831,12 +4375,7 @@ class MainWindow(QMainWindow):
 
     def _show_video_context_menu(self) -> None:
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background: #14161a; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.16); padding: 4px; }"
-            "QMenu::item { padding: 6px 18px 6px 12px; border-radius: 4px; }"
-            "QMenu::item:selected { background: rgba(56,189,248,0.25); color: #ffffff; }"
-            "QMenu::separator { height: 1px; background: rgba(255,255,255,0.10); margin: 4px 8px; }"
-        )
+        menu.setStyleSheet(_MENU_QSS)
         act_play = menu.addAction("Воспроизвести (Пробел)" if self.mpv.paused else "Пауза (Пробел)")
         act_play.triggered.connect(self.mpv.toggle_pause)
         menu.addSeparator()
@@ -3976,6 +4515,7 @@ class MainWindow(QMainWindow):
     def open_settings(self) -> None:
         dlg = SettingsDialog(self.backend, self)
         dlg.exec()
+        self._refresh_start_footer()
 
     def _save_progress(
         self,
@@ -4027,13 +4567,25 @@ class MainWindow(QMainWindow):
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         md = event.mimeData()
-        if md.hasUrls():
+        accepted = bool(
+            md.hasUrls()
+            or (md.hasText() and md.text().strip().lower().startswith(("magnet:", "http://", "https://")))
+        )
+        if accepted:
             event.acceptProposedAction()
-            return
-        if md.hasText() and md.text().strip().lower().startswith(("magnet:", "http://", "https://")):
-            event.acceptProposedAction()
+            if hasattr(self, "dnd_overlay"):
+                self.dnd_overlay.setGeometry(self.rect().adjusted(8, 8, -8, -8))
+                self.dnd_overlay.raise_()
+                self.dnd_overlay.show()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        if hasattr(self, "dnd_overlay"):
+            self.dnd_overlay.hide()
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
+        if hasattr(self, "dnd_overlay"):
+            self.dnd_overlay.hide()
         md = event.mimeData()
         if md.hasUrls():
             for url in md.urls():

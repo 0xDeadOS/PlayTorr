@@ -120,6 +120,61 @@ def extract_info_hash_from_torrent_bytes(raw_bytes: bytes) -> str | None:
         return None
 
 
+def inspect_torrent_files(raw_bytes: bytes) -> dict[str, Any] | None:
+    """Разбирает .torrent и возвращает info_hash, имя и отсортированный список видеофайлов."""
+    if not raw_bytes:
+        return None
+    try:
+        decoded = lt.bdecode(raw_bytes)
+        if not decoded:
+            return None
+        ti = lt.torrent_info(decoded)
+        ih = ""
+        if hasattr(ti, "info_hashes"):
+            ih = _extract_best_hash(ti.info_hashes()) or ""
+        if not ih:
+            raw_ih = str(ti.info_hash()).strip().lower()
+            ih = raw_ih if raw_ih and raw_ih != "0" * len(raw_ih) else ""
+        fs = ti.files()
+        raw_videos: list[dict[str, Any]] = []
+        for idx in range(fs.num_files()):
+            rel_path = fs.file_path(idx).replace("\\", "/")
+            size = int(fs.file_size(idx))
+            name = Path(rel_path).name
+            if Path(name).suffix.lower() in VIDEO_EXTENSIONS:
+                raw_videos.append(
+                    {
+                        "file_index": idx,
+                        "rel_path": rel_path,
+                        "name": name,
+                        "size": size,
+                    }
+                )
+        max_video_size = max((v["size"] for v in raw_videos), default=0)
+        if max_video_size >= 100 * 1024 * 1024:
+            junk_re = re.compile(r"\b(sample|trailer|ncop|nced)\b", re.IGNORECASE)
+            filtered = [
+                v for v in raw_videos
+                if not (
+                    junk_re.search(v["name"])
+                    and v["size"] < 150 * 1024 * 1024
+                    and v["size"] < max_video_size * 0.15
+                )
+            ]
+            if filtered:
+                raw_videos = filtered
+        raw_videos.sort(key=lambda item: _natural_key(item["rel_path"]))
+        for ep_idx, video in enumerate(raw_videos):
+            video["index"] = ep_idx
+        return {
+            "info_hash": ih or None,
+            "name": ti.name() or "",
+            "episodes": raw_videos,
+        }
+    except Exception:
+        return None
+
+
 def _parse_magnet_peers(magnet_uri: str) -> list[tuple[str, int]]:
     """Извлекает необязательные локальные пиры x.pe из magnet-ссылки."""
     peers: list[tuple[str, int]] = []
@@ -202,6 +257,7 @@ class TorrentManager:
         self._open_pieces: dict[int, int] = {}
         self._deadline_pieces: set[int] = set()
         self._preferred_file_index: int | None = None
+        self._auto_select_on_metadata: bool = True
         self._last_window_update: float = 0.0
         self._seeding_enabled: bool = False
         self._upload_limited: bool = False
@@ -602,6 +658,7 @@ class TorrentManager:
         self._open_pieces.clear()
         self._deadline_pieces.clear()
         self._preferred_file_index = None
+        self._auto_select_on_metadata = True
         self._prefetch_active_episode_index = None
         self._uploads_blocked = False
         self._metadata_processed = False
@@ -648,7 +705,12 @@ class TorrentManager:
                     break
         return True
 
-    async def add_magnet(self, magnet_uri: str, preferred_file_index: int | None = None) -> dict[str, Any]:
+    async def add_magnet(
+        self,
+        magnet_uri: str,
+        preferred_file_index: int | None = None,
+        auto_select: bool = True,
+    ) -> dict[str, Any]:
         magnet_uri = magnet_uri.strip()
         if not magnet_uri.lower().startswith("magnet:"):
             raise ValueError("Ссылка должна начинаться с magnet:")
@@ -660,6 +722,7 @@ class TorrentManager:
         await self.save_resume_data_now(timeout=1.5)
         await self._remove_active_torrent_async()
         self._preferred_file_index = preferred_file_index
+        self._auto_select_on_metadata = bool(auto_select)
 
         resume_params = self._load_resume_params(ih)
         used_fastresume = False
@@ -840,7 +903,11 @@ class TorrentManager:
         self._register_torrent_root()
         self._metadata_ready_event.set()
 
-        if self._episodes:
+        if self._episodes and (
+            self._auto_select_on_metadata
+            or len(self._episodes) == 1
+            or preferred_file_index is not None
+        ):
             # Автоматический выбор первой серии (или восстановленной, если явно передана)
             target_ep = 0
             if preferred_file_index is not None:

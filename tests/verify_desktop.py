@@ -240,6 +240,55 @@ def test_ui_geometry_and_icons() -> None:
         assert s_after.get("window_x") == 120 and s_after.get("window_y") == 80
         assert s_after.get("last_open_dir") == str(work_dir)
 
+        # Проверки Группы 2: пустая история, сортировка, бейдж «Просмотрено», скрытие .mkv, футер, inspect_torrent_files
+        from PySide6.QtWidgets import QProgressBar
+        from backend.torrent_manager import inspect_torrent_files
+
+        win._refresh_history()
+        assert win.history_empty_card.isVisible() or not win.history_section.isVisible(), (
+            "При пустой истории должна скрываться history_section и показываться history_empty_card"
+        )
+        assert "Свободно:" in win.lbl_footer_free.text(), (
+            f"Футер должен показывать свободное место на диске, получено: '{win.lbl_footer_free.text()}'"
+        )
+
+        f_done = work_dir / "Movie.Done.2024.mkv"
+        f_wip = work_dir / "Series.S01E03.mkv"
+        f_done.write_bytes(b"\x00" * 16)
+        f_wip.write_bytes(b"\x00" * 16)
+        k_done = local_history_key(f_done)
+        k_wip = local_history_key(f_wip)
+        backend.store.update_progress(k_wip, f_wip.name, position_sec=40.0, duration_sec=600.0, magnet_or_source=str(f_wip), source_kind="local")
+        backend.store.update_progress(k_done, f_done.name, position_sec=590.0, duration_sec=600.0, magnet_or_source=str(f_done), source_kind="local", completed=True)
+        win._refresh_history()
+        assert win.history_list.count() == 2
+        first_data = win.history_list.item(0).data(Qt.ItemDataRole.UserRole)
+        second_data = win.history_list.item(1).data(Qt.ItemDataRole.UserRole)
+        assert first_data["info_hash"] == k_wip, "Незавершённая запись должна быть выше просмотренной"
+        assert second_data["info_hash"] == k_done
+        assert not win.history_list.item(0).text().startswith("Series.S01E03.mkv"), (
+            "Расширение .mkv должно скрываться в отображаемом названии локальной карточки"
+        )
+        done_widget = win.history_list.itemWidget(win.history_list.item(1))
+        assert done_widget is not None and len(done_widget.findChildren(QProgressBar)) == 0, (
+            "У просмотренной карточки не должно быть 100%-полосы прогресса"
+        )
+
+        # Проверяем inspect_torrent_files (натуральная сортировка + фильтр sample)
+        t_root = work_dir / "Pack"
+        t_root.mkdir(parents=True, exist_ok=True)
+        (t_root / "Ep10.mkv").write_bytes(b"a" * 1024)
+        (t_root / "Ep2.mkv").write_bytes(b"b" * 1024)
+        fs = lt.file_storage()
+        lt.add_files(fs, str(t_root))
+        t_obj = lt.create_torrent(fs)
+        lt.set_piece_hashes(t_obj, str(work_dir))
+        meta = inspect_torrent_files(lt.bencode(t_obj.generate()))
+        assert meta is not None and len(meta["episodes"]) == 2
+        assert [ep["name"] for ep in meta["episodes"]] == ["Ep2.mkv", "Ep10.mkv"], (
+            f"Нарушена натуральная сортировка в inspect_torrent_files: {meta['episodes']}"
+        )
+
         win.hud.hide()
         win.close()
         app.processEvents()
@@ -582,7 +631,7 @@ def test_auto_resume_and_history() -> None:
             win._refresh_history()
             labels = [win.history_list.item(i).text() for i in range(win.history_list.count())]
             assert any("Series" in lb for lb in labels), f"Нет .torrent в истории: {labels}"
-            assert any("Movie.mkv" in lb for lb in labels), f"Нет локального файла в истории: {labels}"
+            assert any("Movie" in lb and "Movie.mkv" not in lb for lb in labels), f"Нет локального файла (без .mkv) в истории: {labels}"
 
             # Проверка авто-перемотки и отсутствия утечки start в реальном mpv.exe
             if shutil.which("ffmpeg"):

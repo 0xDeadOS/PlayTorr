@@ -263,6 +263,13 @@ ICONS: dict[str, str] = {
         '<path d="M8 4h8l-1.2 5.5L17 12v1.5H7V12l2.2-2.5L8 4z"/>'
         "</svg>"
     ),
+    "more": (
+        '<svg viewBox="0 0 24 24" fill="none">'
+        '<circle cx="5.5" cy="12" r="1.7" fill="{c}"/>'
+        '<circle cx="12" cy="12" r="1.7" fill="{c}"/>'
+        '<circle cx="18.5" cy="12" r="1.7" fill="{c}"/>'
+        "</svg>"
+    ),
 }
 
 _PIXMAP_CACHE: dict[tuple[str, int, str, float], QPixmap] = {}
