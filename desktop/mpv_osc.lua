@@ -1250,6 +1250,17 @@ local function on_mouse_move(mx, my)
     bump_visibility()
 end
 
+local function toggle_menu(kind)
+    drawer_open = false
+    menu_scroll = 0
+    if open_menu == kind then
+        open_menu = nil
+    else
+        open_menu = kind
+    end
+    bump_visibility()
+end
+
 local function on_mouse_down(btn, mx, my)
     if mx and my then last_mouse_x, last_mouse_y = mx, my end
     if btn == "right" then
@@ -1312,25 +1323,13 @@ local function on_mouse_down(btn, mx, my)
             send_action("select-ep", b.data)
             bump_visibility()
         elseif b.id == "menu-audio" then
-            drawer_open = false
-            menu_scroll = 0
-            open_menu = (open_menu == "audio") and nil or "audio"
-            bump_visibility()
+            toggle_menu("audio")
         elseif b.id == "menu-sub" then
-            drawer_open = false
-            menu_scroll = 0
-            open_menu = (open_menu == "sub") and nil or "sub"
-            bump_visibility()
+            toggle_menu("sub")
         elseif b.id == "menu-speed" then
-            drawer_open = false
-            menu_scroll = 0
-            open_menu = (open_menu == "speed") and nil or "speed"
-            bump_visibility()
+            toggle_menu("speed")
         elseif b.id == "menu-chapters" then
-            drawer_open = false
-            menu_scroll = 0
-            open_menu = (open_menu == "chapters") and nil or "chapters"
-            bump_visibility()
+            toggle_menu("chapters")
         elseif b.id == "close-menu" then
             open_menu = nil
             bump_visibility()
@@ -1529,15 +1528,9 @@ mp.register_script_message("tvp-cmd", function(cmd)
         drawer_open = not drawer_open
         bump_visibility()
     elseif cmd == "open-menu-audio" then
-        drawer_open = false
-        menu_scroll = 0
-        open_menu = "audio"
-        bump_visibility()
+        toggle_menu("audio")
     elseif cmd == "open-menu-sub" then
-        drawer_open = false
-        menu_scroll = 0
-        open_menu = "sub"
-        bump_visibility()
+        toggle_menu("sub")
     elseif cmd == "close-drawer" then
         if open_menu then
             open_menu = nil
