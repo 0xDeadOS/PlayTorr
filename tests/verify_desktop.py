@@ -205,6 +205,41 @@ def test_ui_geometry_and_icons() -> None:
         finally:
             win.mpv.set_audio = orig_set_audio
 
+        # Проверяем inline-валидацию, Esc и невоскрешение удалённой активной сессии
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QKeyEvent
+        from backend.state_store import local_history_key
+
+        win._mode = "start"
+        win.stack.setCurrentIndex(0)
+        ok_bad = win.open_target("rutracker.org/forum/viewtopic.php?t=12345", from_input=True)
+        assert ok_bad is False, "Невалидная строка не должна открываться"
+        assert win._mode == "start", "При невалидном вводе нельзя уходить в плеер"
+        assert win.lbl_input_feedback.isVisible(), "Должна отображаться inline-ошибка под полем ввода"
+        esc_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        win.keyPressEvent(esc_ev)
+        assert not win.lbl_input_feedback.isVisible(), "Esc должен скрывать inline-ошибку на стартовом экране"
+
+        fake_video = work_dir / "sample_active.mkv"
+        fake_video.write_bytes(b"\x00" * 16)
+        win.open_local_video(fake_video, build_playlist=False)
+        win.mpv.position = 25.0
+        win.mpv.duration = 120.0
+        win.go_home()
+        vkey = local_history_key(fake_video)
+        entry = backend.store.get_progress(vkey)
+        assert entry is not None, "После go_home запись локального видео должна быть в истории"
+        win._remove_history_item(entry, delete_files=False)
+        assert backend.store.get_progress(vkey) is None, "Запись должна удалиться из истории"
+        assert win._source_kind == "", "Активная сессия удалённой записи должна остановиться"
+        win._save_progress()
+        assert backend.store.get_progress(vkey) is None, "Удалённая запись не должна воскресать после _save_progress()"
+
+        backend.store.update_settings(window_x=120, window_y=80, last_open_dir=str(work_dir))
+        s_after = backend.store.get_settings()
+        assert s_after.get("window_x") == 120 and s_after.get("window_y") == 80
+        assert s_after.get("last_open_dir") == str(work_dir)
+
         win.hud.hide()
         win.close()
         app.processEvents()

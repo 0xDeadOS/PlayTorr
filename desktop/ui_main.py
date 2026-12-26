@@ -15,12 +15,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
     QCursor,
     QDragEnterEvent,
+    QDragLeaveEvent,
     QDropEvent,
     QFontMetrics,
     QGuiApplication,
@@ -151,6 +152,27 @@ def format_bytes(num: int | float) -> str:
         idx += 1
     fmt = f"{val:.0f}" if (val >= 100 or idx == 0) else f"{val:.1f}"
     return f"{fmt} {units[idx]}"
+
+
+def _path_size_bytes(path: Path) -> int:
+    """Безопасно подсчитывает размер файла или каталога в байтах."""
+    try:
+        if not path.exists():
+            return 0
+        if path.is_file():
+            return int(path.stat().st_size)
+        if path.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(path):
+                for fname in files:
+                    try:
+                        total += int((Path(root) / fname).stat().st_size)
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        return 0
+    return 0
 
 
 def _enable_windows_dark_titlebar(widget: QWidget) -> None:
@@ -767,6 +789,9 @@ class EpisodeItemWidget(QWidget):
 class SettingsDialog(QDialog):
     """Окно настроек папки загрузок, раздачи (seeding) и очистки кэша."""
 
+    cacheSizeReady = Signal(int)
+    cacheCleared = Signal(int, str)
+
     def __init__(self, backend: EmbeddedBackendServer, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.backend = backend
@@ -774,6 +799,8 @@ class SettingsDialog(QDialog):
         self.setMinimumWidth(520)
         self.setStyleSheet(APP_QSS)
         _enable_windows_dark_titlebar(self)
+        self.cacheSizeReady.connect(self._on_cache_size_ready)
+        self.cacheCleared.connect(self._on_cache_cleared)
 
         settings = backend.store.get_settings()
         layout = QVBoxLayout(self)
@@ -851,6 +878,7 @@ class SettingsDialog(QDialog):
         btn_clear.setMinimumHeight(36)
         btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clear.clicked.connect(self._clear_cache)
+        self.btn_clear = btn_clear
 
         cc_l.addLayout(cc_txt, 1)
         cc_l.addWidget(btn_clear)
@@ -862,17 +890,30 @@ class SettingsDialog(QDialog):
         btn_cancel.setMinimumHeight(36)
         btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cancel.clicked.connect(self.reject)
+        self.btn_cancel = btn_cancel
         btn_save = QPushButton("Сохранить")
         btn_save.setObjectName("primaryBtn")
         btn_save.setMinimumHeight(36)
         btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_save.clicked.connect(self._save)
+        self.btn_save = btn_save
         footer.addWidget(btn_cancel)
         footer.addWidget(btn_save)
         layout.addLayout(footer)
 
     def _refresh_cache_size(self) -> None:
-        size = get_managed_cache_size(self.backend.store, resume_dir=self.backend.torrent.resume_dir)
+        self.cache_lbl.setText("Подсчёт…")
+
+        def _calc() -> None:
+            try:
+                size = get_managed_cache_size(self.backend.store, resume_dir=self.backend.torrent.resume_dir)
+            except Exception:
+                size = 0
+            self.cacheSizeReady.emit(int(size))
+
+        threading.Thread(target=_calc, name="cache_size_calc", daemon=True).start()
+
+    def _on_cache_size_ready(self, size: int) -> None:
         self.cache_lbl.setText(format_bytes(size))
 
     def _browse_dir(self) -> None:
@@ -888,8 +929,28 @@ class SettingsDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:
-            freed = self.backend.clear_cache_sync()
-            self._refresh_cache_size()
+            self.btn_clear.setEnabled(False)
+            self.btn_save.setEnabled(False)
+            self.btn_cancel.setEnabled(False)
+            self.cache_lbl.setText("Очистка кэша…")
+
+            def _do_clear() -> None:
+                try:
+                    freed = int(self.backend.clear_cache_sync())
+                    self.cacheCleared.emit(freed, "")
+                except Exception as exc:
+                    self.cacheCleared.emit(0, str(exc))
+
+            threading.Thread(target=_do_clear, name="cache_clear_worker", daemon=True).start()
+
+    def _on_cache_cleared(self, freed: int, err: str) -> None:
+        self.btn_clear.setEnabled(True)
+        self.btn_save.setEnabled(True)
+        self.btn_cancel.setEnabled(True)
+        self._refresh_cache_size()
+        if err:
+            QMessageBox.warning(self, "Ошибка очистки", err)
+        else:
             QMessageBox.information(self, "Готово", f"Кэш очищен. Освобождено: {format_bytes(freed)}")
 
     def _save(self) -> None:
@@ -1615,6 +1676,7 @@ class MainWindow(QMainWindow):
 
     externalSkipReady = Signal(str, list)  # source_key, chapters
     subtitleDownloaded = Signal(str, str, str)  # expected_source_key, file_path, title
+    torrentUrlFetched = Signal(int, object, str)  # req_id, tmp_path | None, error
 
     def __init__(self, backend: EmbeddedBackendServer, startup_target: str | None = None) -> None:
         super().__init__()
@@ -1624,10 +1686,28 @@ class MainWindow(QMainWindow):
         win_w = max(780, int(saved_settings.get("window_width", 1240) or 1240))
         win_h = max(480, int(saved_settings.get("window_height", 740) or 740))
         self.resize(win_w, win_h)
+        saved_x = saved_settings.get("window_x")
+        saved_y = saved_settings.get("window_y")
+        if saved_x is not None and saved_y is not None:
+            try:
+                cand = QRect(int(saved_x), int(saved_y), win_w, win_h)
+                visible_on_screen = False
+                for scr in QGuiApplication.screens():
+                    avail = scr.availableGeometry()
+                    inter = cand.intersected(avail)
+                    if inter.width() >= 120 and inter.height() >= 80 and cand.top() >= avail.top() - 10:
+                        visible_on_screen = True
+                        break
+                if visible_on_screen:
+                    self.move(int(saved_x), int(saved_y))
+            except (TypeError, ValueError):
+                pass
         self.setMinimumSize(780, 480)
         self.setAcceptDrops(True)
         self.setStyleSheet(APP_QSS)
         self._restore_maximized = bool(saved_settings.get("window_maximized", False))
+        self._url_fetch_seq = 0
+        self._input_feedback_is_error = False
         self._saved_volume = max(0.0, min(130.0, float(saved_settings.get("volume", 100.0) or 100.0)))
         self._saved_muted = bool(saved_settings.get("muted", False))
         self._always_on_top = False
@@ -1787,8 +1867,9 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.start_magnet_input = QLineEdit()
-        self.start_magnet_input.setPlaceholderText("Вставьте magnet-ссылку или URL на .torrent…")
+        self.start_magnet_input.setPlaceholderText("Вставьте magnet-ссылку, URL на .torrent или путь к файлу / папке…")
         self.start_magnet_input.returnPressed.connect(self._on_start_magnet)
+        self.start_magnet_input.textChanged.connect(self._on_start_input_text_changed)
         btn_paste = QPushButton("Вставить")
         btn_paste.setIcon(svg_icon("clipboard", size=14, color="#d4d8e0", active_color="#ffffff"))
         btn_paste.setIconSize(QSize(14, 14))
@@ -1803,10 +1884,17 @@ class MainWindow(QMainWindow):
         btn_go.setMinimumHeight(38)
         btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_go.clicked.connect(self._on_start_magnet)
+        self.btn_start_go = btn_go
         row.addWidget(self.start_magnet_input, 1)
         row.addWidget(btn_paste)
         row.addWidget(btn_go)
         cl.addLayout(row)
+
+        self.lbl_input_feedback = QLabel("")
+        self.lbl_input_feedback.setWordWrap(True)
+        self.lbl_input_feedback.setStyleSheet("color: #fb7185; font-size: 11px; border: none; background: transparent;")
+        self.lbl_input_feedback.hide()
+        cl.addWidget(self.lbl_input_feedback)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
@@ -1828,7 +1916,7 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(btn_open_video, 1)
         cl.addLayout(btn_row)
 
-        hint = QLabel("Или перетащите .torrent / видеофайл прямо в окно плеера")
+        hint = QLabel("Или перетащите magnet, .torrent, видеофайл или папку прямо в окно плеера")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setStyleSheet("color: #7a8290; font-size: 11px; border: none; background: transparent;")
         cl.addWidget(hint)
@@ -1842,13 +1930,20 @@ class MainWindow(QMainWindow):
         as_l.setContentsMargins(14, 10, 14, 10)
         as_l.setSpacing(10)
         as_txt = QVBoxLayout()
-        as_txt.setSpacing(2)
+        as_txt.setSpacing(3)
         self.lbl_active_title = ElidedLabel("Активная сессия", elide_mode=Qt.TextElideMode.ElideMiddle)
         self.lbl_active_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #f2f4f8; border: none; background: transparent;")
         self.lbl_active_meta = QLabel("")
         self.lbl_active_meta.setStyleSheet("font-size: 11px; color: #38bdf8; border: none; background: transparent;")
+        self.active_session_prog = QProgressBar()
+        self.active_session_prog.setObjectName("cardProg")
+        self.active_session_prog.setRange(0, 100)
+        self.active_session_prog.setTextVisible(False)
+        self.active_session_prog.setFixedHeight(4)
+        self.active_session_prog.hide()
         as_txt.addWidget(self.lbl_active_title)
         as_txt.addWidget(self.lbl_active_meta)
+        as_txt.addWidget(self.active_session_prog)
         btn_resume_session = QPushButton("Вернуться")
         btn_resume_session.setObjectName("primaryBtn")
         btn_resume_session.setMinimumHeight(32)
@@ -1892,6 +1987,7 @@ class MainWindow(QMainWindow):
         self.history_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.history_list.customContextMenuRequested.connect(self._on_history_context_menu)
         self.history_list.itemClicked.connect(self._on_history_clicked)
+        self.history_list.installEventFilter(self)
         hs_l.addWidget(self.history_list, 1)
 
         layout.addWidget(self.history_section, 1)
@@ -1921,6 +2017,7 @@ class MainWindow(QMainWindow):
         self.mpv.clientMessage.connect(self._on_mpv_client_message)
         self.externalSkipReady.connect(self._apply_external_skip_segments)
         self.subtitleDownloaded.connect(self._on_subtitle_downloaded)
+        self.torrentUrlFetched.connect(self._on_torrent_url_fetched)
 
         # Кнопки HUD
         self.hud.btn_play.clicked.connect(self.mpv.toggle_pause)
@@ -1973,6 +2070,8 @@ class MainWindow(QMainWindow):
             target = self._startup_target
             self._startup_target = None
             QTimer.singleShot(150, lambda: self.open_target(target))
+        elif self._mode == "start":
+            self.start_magnet_input.setFocus()
         self._sync_hud_geometry()
 
     def moveEvent(self, event) -> None:
@@ -1994,7 +2093,20 @@ class MainWindow(QMainWindow):
                     self.hud.show()
 
     def eventFilter(self, watched, event) -> bool:
-        if watched is self.video_surface and event.type() in (
+        if watched is self.history_list and event.type() == QEvent.Type.KeyPress:
+            k = event.key()
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                cur = self.history_list.currentItem()
+                if cur is not None:
+                    self._on_history_clicked(cur)
+                    return True
+            elif k == Qt.Key.Key_Delete:
+                cur = self.history_list.currentItem()
+                if cur is not None:
+                    self._remove_history_item(cur.data(Qt.ItemDataRole.UserRole) or {}, delete_files=False)
+                    return True
+        video_surface = getattr(self, "video_surface", None)
+        if video_surface is not None and watched is video_surface and event.type() in (
             QEvent.Type.Resize,
             QEvent.Type.Move,
             QEvent.Type.Show,
@@ -2022,34 +2134,125 @@ class MainWindow(QMainWindow):
 
     # --- Открытие раздач и файлов ---
 
-    def open_target(self, target: str) -> None:
+    def _get_last_open_dir(self) -> str:
+        raw = str(self.backend.store.get_settings().get("last_open_dir") or "").strip()
+        if raw:
+            try:
+                p = Path(raw)
+                if p.is_dir():
+                    return str(p)
+            except OSError:
+                pass
+        return ""
+
+    def _remember_open_dir(self, file_path: str | Path) -> None:
+        try:
+            parent = Path(file_path).resolve().parent
+            if parent.is_dir():
+                self.backend.store.update_settings(last_open_dir=str(parent))
+        except OSError:
+            pass
+
+    def _set_start_input_feedback(self, text: str, is_error: bool = True) -> None:
+        if not text:
+            self._clear_start_input_feedback()
+            return
+        self._input_feedback_is_error = bool(is_error)
+        if is_error:
+            self.lbl_input_feedback.setStyleSheet(
+                "color: #fb7185; font-size: 11px; border: none; background: transparent;"
+            )
+            self.start_magnet_input.setStyleSheet("QLineEdit { border: 1px solid rgba(251, 113, 133, 0.75); }")
+        else:
+            self.lbl_input_feedback.setStyleSheet(
+                "color: #38bdf8; font-size: 11px; border: none; background: transparent;"
+            )
+            self.start_magnet_input.setStyleSheet("")
+        self.lbl_input_feedback.setText(text)
+        self.lbl_input_feedback.show()
+
+    def _clear_start_input_feedback(self) -> None:
+        self._input_feedback_is_error = False
+        self.lbl_input_feedback.clear()
+        self.lbl_input_feedback.hide()
+        self.start_magnet_input.setStyleSheet("")
+
+    def _on_start_input_text_changed(self, _text: str) -> None:
+        if self._input_feedback_is_error:
+            self._clear_start_input_feedback()
+        if not self.btn_start_go.isEnabled():
+            self._url_fetch_seq += 1
+            self.btn_start_go.setEnabled(True)
+            self._clear_start_input_feedback()
+
+    def _show_open_error(self, message: str, inline: bool = False) -> None:
+        if inline or self._mode == "start":
+            self._set_start_input_feedback(message, is_error=True)
+        else:
+            QMessageBox.warning(self, "Ошибка открытия", message)
+
+    def open_target(self, target: str, from_input: bool = False) -> bool:
         t = (target or "").strip()
         if not t:
-            return
+            if from_input:
+                self._show_open_error("Введите magnet-ссылку, URL на .torrent или путь к видео", inline=True)
+            return False
         if t.lower().startswith("magnet:"):
+            if extract_info_hash_from_magnet(t) is None:
+                self._show_open_error("Некорректная magnet-ссылка (не найден info_hash)", inline=from_input)
+                return False
+            if from_input:
+                self.start_magnet_input.clear()
+                self._clear_start_input_feedback()
             self.open_magnet(t)
-            return
+            return True
         if t.lower().startswith(("http://", "https://")):
-            self._open_torrent_url(t)
-            return
-        p = Path(t)
-        if p.is_dir():
+            self._open_torrent_url(t, from_input=from_input)
+            return True
+        clean_path_str = t.strip('"').strip("'")
+        try:
+            p = Path(clean_path_str)
+            is_dir = p.is_dir()
+            is_file = p.is_file()
+        except OSError:
+            is_dir = False
+            is_file = False
+        if is_dir:
             videos = self._scan_folder_videos(p)
             if videos:
+                if from_input:
+                    self.start_magnet_input.clear()
+                    self._clear_start_input_feedback()
                 self.open_local_video(videos[0])
-            else:
-                QMessageBox.information(self, "Нет видео", f"В папке не найдено видеофайлов:\n{p}")
-            return
-        if p.is_file():
+                return True
+            self._show_open_error(f"В папке не найдено видеофайлов: {p.name or p}", inline=from_input)
+            return False
+        if is_file:
             ext = p.suffix.lower()
             if ext == ".torrent":
+                if from_input:
+                    self.start_magnet_input.clear()
+                    self._clear_start_input_feedback()
                 self.open_torrent_file(p)
-            elif ext in SUB_EXTS and self._mode == "player":
+                return True
+            if ext in SUB_EXTS and self._mode == "player":
                 self.ensure_mpv_started()
                 self.mpv.add_subtitle(str(p.resolve()), title=p.name, select=True)
                 self._show_osd(f"Субтитры подключены: {p.name}")
-            elif ext in VIDEO_EXTS:
+                return True
+            if ext in VIDEO_EXTS:
+                if from_input:
+                    self.start_magnet_input.clear()
+                    self._clear_start_input_feedback()
                 self.open_local_video(p)
+                return True
+            self._show_open_error(f"Неподдерживаемый тип файла: {p.name}", inline=from_input)
+            return False
+        self._show_open_error(
+            "Не удалось распознать ссылку или путь. Укажите magnet:, URL на .torrent или путь к файлу.",
+            inline=from_input,
+        )
+        return False
 
     def _scan_folder_videos(self, folder: Path) -> list[Path]:
         if not folder.is_dir():
@@ -2067,15 +2270,34 @@ class MainWindow(QMainWindow):
     def _paste_from_clipboard(self) -> None:
         text = (QGuiApplication.clipboard().text() or "").strip()
         if not text:
+            self._set_start_input_feedback("Буфер обмена пуст", is_error=True)
             return
         self.start_magnet_input.setText(text)
-        if text.lower().startswith(("magnet:", "http://", "https://")) or Path(text).exists():
-            self.open_target(text)
+        self.start_magnet_input.setFocus()
+        low = text.lower()
+        clean = text.strip('"').strip("'")
+        try:
+            looks_valid = (
+                low.startswith(("magnet:", "http://", "https://"))
+                or Path(clean).exists()
+            )
+        except OSError:
+            looks_valid = False
+        if not looks_valid:
+            self._set_start_input_feedback(
+                "Проверьте строку: ожидается magnet-ссылка, URL на .torrent или путь к файлу.",
+                is_error=True,
+            )
 
-    def _open_torrent_url(self, url: str) -> None:
-        self.ensure_mpv_started()
-        self._set_buffer_text("Скачивание .torrent файла...")
-        self._enter_player_mode()
+    def _open_torrent_url(self, url: str, from_input: bool = False) -> None:
+        self._url_fetch_seq += 1
+        req_id = self._url_fetch_seq
+        self._url_fetch_from_input = from_input
+        if self._mode == "start":
+            self.btn_start_go.setEnabled(False)
+            self._set_start_input_feedback("Скачивание .torrent-файла…", is_error=False)
+        else:
+            self._set_buffer_text("Скачивание .torrent файла...")
 
         def _fetch() -> None:
             try:
@@ -2084,29 +2306,54 @@ class MainWindow(QMainWindow):
                     raw = resp.read(10 * 1024 * 1024 + 1)
                 if len(raw) > 10 * 1024 * 1024:
                     raise ValueError("Файл .torrent слишком большой (> 10 МБ)")
+                if extract_info_hash_from_torrent_bytes(raw) is None:
+                    raise ValueError("По ссылке получен не .torrent-файл (возможно, это обычная веб-страница)")
                 tmp_path = self._temp_subs_dir / f"remote_{int(time.time())}.torrent"
                 self._temp_subs_dir.mkdir(parents=True, exist_ok=True)
                 tmp_path.write_bytes(raw)
-                QTimer.singleShot(0, self, lambda p=tmp_path: self.open_torrent_file(p))
+                self.torrentUrlFetched.emit(req_id, tmp_path, "")
             except Exception as exc:
-                QTimer.singleShot(0, self, lambda e=str(exc): (self._set_buffer_text(""), QMessageBox.warning(self, "Ошибка загрузки", e)))
+                self.torrentUrlFetched.emit(req_id, None, str(exc))
 
-        threading.Thread(target=_fetch, daemon=True).start()
+        threading.Thread(target=_fetch, name="torrent_url_fetch", daemon=True).start()
+
+    def _on_torrent_url_fetched(self, req_id: int, tmp_path: object, err: str) -> None:
+        if req_id != self._url_fetch_seq:
+            return
+        self.btn_start_go.setEnabled(True)
+        if err:
+            self._set_buffer_text("")
+            if self._mode == "player" and not self._current_media_url:
+                self.go_home()
+            if self._mode == "start":
+                self._set_start_input_feedback(f"Не удалось загрузить .torrent: {err}", is_error=True)
+            else:
+                QMessageBox.warning(self, "Ошибка загрузки", err)
+            return
+        if isinstance(tmp_path, Path):
+            self._clear_start_input_feedback()
+            if getattr(self, "_url_fetch_from_input", False):
+                self.start_magnet_input.clear()
+            self.open_torrent_file(tmp_path)
 
     def _on_start_magnet(self) -> None:
-        text = self.start_magnet_input.text().strip()
-        if text:
-            self.open_target(text)
+        self.open_target(self.start_magnet_input.text(), from_input=True)
 
     def _pick_torrent_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть .torrent", "", "Торренты (*.torrent)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Открыть .torrent", self._get_last_open_dir(), "Торренты (*.torrent)"
+        )
         if path:
+            self._remember_open_dir(path)
             self.open_torrent_file(Path(path))
 
     def _pick_local_video(self) -> None:
         exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть видео", "", f"Видео ({exts});;Все файлы (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Открыть видео", self._get_last_open_dir(), f"Видео ({exts});;Все файлы (*)"
+        )
         if path:
+            self._remember_open_dir(path)
             self.open_local_video(Path(path))
 
     def open_magnet(self, magnet: str, preferred_file_index: int | None = None) -> None:
@@ -2140,7 +2387,9 @@ class MainWindow(QMainWindow):
                 )
         except Exception as exc:
             self.hud.buffer_badge.hide()
-            QMessageBox.warning(self, "Ошибка", str(exc))
+            self._source_kind = ""
+            self.go_home()
+            self._show_open_error(str(exc), inline=True)
 
     def open_torrent_file(self, path: Path, preferred_file_index: int | None = None) -> None:
         self.ensure_mpv_started()
@@ -2186,7 +2435,9 @@ class MainWindow(QMainWindow):
                 )
         except Exception as exc:
             self.hud.buffer_badge.hide()
-            QMessageBox.warning(self, "Ошибка", str(exc))
+            self._source_kind = ""
+            self.go_home()
+            self._show_open_error(str(exc), inline=True)
 
     def open_local_video(self, path: Path, build_playlist: bool = True) -> None:
         self.ensure_mpv_started()
@@ -2343,27 +2594,75 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(0)
         self._refresh_history()
         self._refresh_active_session_banner()
+        self.start_magnet_input.setFocus()
 
     def _refresh_active_session_banner(self) -> None:
         if self._mode != "start":
             return
         if self._source_kind == "torrent":
             st = self.backend.torrent.get_status()
-            if st.get("state") not in ("idle", None):
-                self.lbl_active_title.setText(st.get("name") or "Активная раздача")
+            state = st.get("state")
+            err = st.get("error")
+            if state not in ("idle", None):
+                self.lbl_active_title.setText(st.get("name") or "Magnet-раздача")
                 pct = int(round((st.get("file_progress") or 0) * 100))
-                spd = format_bytes(st.get("download_rate", 0))
                 peers = st.get("num_peers", 0)
-                self.lbl_active_meta.setText(f"Торрент  •  Загружено {pct}%  •  ↓ {spd}/с  •  Пиры: {peers}")
+                seeds = st.get("num_seeds", 0)
+                if state == "error" or err:
+                    self.lbl_active_meta.setStyleSheet(
+                        "font-size: 11px; color: #fb7185; border: none; background: transparent;"
+                    )
+                    self.lbl_active_meta.setText(f"Ошибка раздачи: {err or 'неизвестная ошибка'}")
+                    self.active_session_prog.hide()
+                elif state == "metadata":
+                    self.lbl_active_meta.setStyleSheet(
+                        "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
+                    )
+                    self.lbl_active_meta.setText(f"Получение метаданных…  •  Пиры: {peers} / Сиды: {seeds}")
+                    self.active_session_prog.hide()
+                elif state == "seeding":
+                    self.lbl_active_meta.setStyleSheet(
+                        "font-size: 11px; color: #34d399; border: none; background: transparent;"
+                    )
+                    up_spd = format_bytes(st.get("upload_rate", 0))
+                    seeding_on = bool(self.backend.store.get_settings().get("seeding_enabled", False))
+                    meta = (
+                        f"Загружено 100%  •  Раздача ↑ {up_spd}/с  •  Пиры: {peers}"
+                        if seeding_on
+                        else "Загружено 100%  •  Готово к просмотру"
+                    )
+                    self.lbl_active_meta.setText(meta)
+                    self.active_session_prog.setValue(100)
+                    self.active_session_prog.show()
+                else:
+                    self.lbl_active_meta.setStyleSheet(
+                        "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
+                    )
+                    spd = format_bytes(st.get("download_rate", 0))
+                    self.lbl_active_meta.setText(f"Торрент  •  Загружено {pct}%  •  ↓ {spd}/с  •  Пиры: {peers}")
+                    self.active_session_prog.setValue(max(2, pct) if pct > 0 else 0)
+                    self.active_session_prog.setVisible(pct > 0)
                 self.active_session_card.show()
                 return
         elif self._source_kind == "local" and self._local_path is not None:
             self.lbl_active_title.setText(self._local_path.name)
-            pos_t = format_time(self.mpv.position)
-            dur_t = format_time(self.mpv.duration)
+            pos_v = self.mpv.position
+            dur_v = self.mpv.duration
+            pos_t = format_time(pos_v)
+            dur_t = format_time(dur_v)
+            self.lbl_active_meta.setStyleSheet(
+                "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
+            )
             self.lbl_active_meta.setText(f"Локальное видео  •  {pos_t} / {dur_t}")
+            if dur_v > 0:
+                pct = int(round(max(0.0, min(1.0, pos_v / dur_v)) * 100))
+                self.active_session_prog.setValue(max(2, pct) if pct > 0 else 0)
+                self.active_session_prog.setVisible(pct > 0)
+            else:
+                self.active_session_prog.hide()
             self.active_session_card.show()
             return
+        self.active_session_prog.hide()
         self.active_session_card.hide()
 
     def _return_to_active_session(self) -> None:
@@ -2372,8 +2671,9 @@ class MainWindow(QMainWindow):
         self._enter_player_mode()
         self.mpv.set_pause(False)
 
-    def _stop_active_session(self) -> None:
-        self._save_progress()
+    def _stop_active_session(self, save_progress: bool = True) -> None:
+        if save_progress:
+            self._save_progress()
         self.mpv.stop_playback()
         if self._source_kind == "torrent":
             try:
@@ -2382,6 +2682,7 @@ class MainWindow(QMainWindow):
                 pass
         self._source_kind = ""
         self._reset_playback_state()
+        self.active_session_prog.hide()
         self.active_session_card.hide()
         self._refresh_history()
 
@@ -2684,6 +2985,44 @@ class MainWindow(QMainWindow):
             else:
                 QMessageBox.warning(self, "Файл не найден", f"Видеофайл не найден:\n{lpath}")
 
+    def _remove_history_item(self, data: dict[str, Any], delete_files: bool = False) -> None:
+        ih = str(data.get("info_hash") or "")
+        if not ih:
+            return
+        is_active = bool(
+            (self._source_kind == "torrent" and self._info_hash and self._info_hash.lower() == ih.lower())
+            or (self._source_kind == "local" and self._source_key and self._source_key.lower() == ih.lower())
+        )
+        if delete_files:
+            managed_p_str = data.get("managed_path") or (self.backend.store.get_progress(ih) or {}).get("managed_path")
+            sz = _path_size_bytes(Path(managed_p_str)) if managed_p_str else 0
+            title = str(data.get("name") or ih)
+            size_note = f" ({format_bytes(sz)})" if sz > 0 else ""
+            ans = QMessageBox.question(
+                self,
+                "Удаление файлов",
+                f"Удалить «{title}» из истории и стереть загруженные файлы с диска{size_note}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        if is_active:
+            self._stop_active_session(save_progress=False)
+        removed = self.backend.store.remove_history_entry(ih) or data
+        if delete_files:
+            managed_p = removed.get("managed_path")
+            if managed_p:
+                allowed = [
+                    self.backend.store.get_download_dir().resolve(),
+                    self.backend.store.default_download_dir.resolve(),
+                ]
+                delete_managed_path(Path(managed_p), allowed)
+            resume_file = self.backend.store.data_dir / "resume" / f"{ih.lower()}.fastresume"
+            resume_file.unlink(missing_ok=True)
+        self._refresh_history()
+        self._refresh_active_session_banner()
+
     def _on_history_context_menu(self, pos: QPoint) -> None:
         item = self.history_list.itemAt(pos)
         if item is None:
@@ -2717,22 +3056,9 @@ class MainWindow(QMainWindow):
             if target_p and target_p.exists():
                 _reveal_in_explorer(target_p)
         elif chosen is act_remove and ih:
-            self.backend.store.remove_history_entry(ih)
-            self._refresh_history()
+            self._remove_history_item(data, delete_files=False)
         elif act_remove_files is not None and chosen is act_remove_files and ih:
-            if self._info_hash and self._info_hash == ih.lower():
-                self._stop_active_session()
-            removed = self.backend.store.remove_history_entry(ih) or data
-            managed_p = removed.get("managed_path")
-            if managed_p:
-                allowed = [
-                    self.backend.store.get_download_dir().resolve(),
-                    self.backend.store.default_download_dir.resolve(),
-                ]
-                delete_managed_path(Path(managed_p), allowed)
-            resume_file = self.backend.store.data_dir / "resume" / f"{ih.lower()}.fastresume"
-            resume_file.unlink(missing_ok=True)
-            self._refresh_history()
+            self._remove_history_item(data, delete_files=True)
 
     # --- Опрос торрента ---
 
@@ -3404,8 +3730,11 @@ class MainWindow(QMainWindow):
 
     def _pick_external_sub(self) -> None:
         exts = " ".join(f"*{e}" for e in sorted(SUB_EXTS))
-        path, _ = QFileDialog.getOpenFileName(self, "Загрузить субтитры", "", f"Субтитры ({exts})")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Загрузить субтитры", self._get_last_open_dir(), f"Субтитры ({exts})"
+        )
         if path:
+            self._remember_open_dir(path)
             self.mpv.add_subtitle(path, title=Path(path).name, select=True)
 
     # --- Серии и автопереход ---
@@ -3653,6 +3982,8 @@ class MainWindow(QMainWindow):
         override_position: float | None = None,
         force_completed: bool | None = None,
     ) -> None:
+        if self._mode == "start" and override_position is None and force_completed is None:
+            return
         if override_position is None and self._pending_resume_sec is not None:
             return
         pos = float(override_position) if override_position is not None else self.mpv.position
@@ -3722,6 +4053,12 @@ class MainWindow(QMainWindow):
         key = event.key()
         mods = event.modifiers()
         if self._mode != "player":
+            if key == Qt.Key.Key_Escape:
+                if self.start_magnet_input.text() or self.lbl_input_feedback.isVisible():
+                    self.start_magnet_input.clear()
+                    self._clear_start_input_feedback()
+                    event.accept()
+                    return
             if key == Qt.Key.Key_V and (mods & Qt.KeyboardModifier.ControlModifier):
                 if not self.start_magnet_input.hasFocus():
                     self._paste_from_clipboard()
@@ -3821,6 +4158,8 @@ class MainWindow(QMainWindow):
                 window_width=max(780, geo.width()),
                 window_height=max(480, geo.height()),
                 window_maximized=is_max,
+                window_x=geo.x(),
+                window_y=geo.y(),
             )
         except Exception:
             pass

@@ -90,6 +90,9 @@ class StateStore:
                 "window_width": 1240,
                 "window_height": 740,
                 "window_maximized": False,
+                "window_x": None,
+                "window_y": None,
+                "last_open_dir": "",
             },
             "history": {},
             "managed_downloads": [],
@@ -144,6 +147,9 @@ class StateStore:
         window_width: int | None = None,
         window_height: int | None = None,
         window_maximized: bool | None = None,
+        window_x: int | None = None,
+        window_y: int | None = None,
+        last_open_dir: str | None = None,
     ) -> dict[str, Any]:
         if download_dir is not None and download_dir.strip():
             target = Path(download_dir.strip()).expanduser().resolve()
@@ -165,6 +171,12 @@ class StateStore:
             self._state["settings"]["window_height"] = int(window_height)
         if window_maximized is not None:
             self._state["settings"]["window_maximized"] = bool(window_maximized)
+        if window_x is not None:
+            self._state["settings"]["window_x"] = int(window_x)
+        if window_y is not None:
+            self._state["settings"]["window_y"] = int(window_y)
+        if last_open_dir is not None:
+            self._state["settings"]["last_open_dir"] = str(last_open_dir).strip()
         self._save()
         return self.get_settings()
 
