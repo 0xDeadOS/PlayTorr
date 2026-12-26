@@ -274,6 +274,15 @@ class StateStore:
                 return dict(removed)
             return None
 
+    def clear_managed_path(self, info_hash: str) -> None:
+        """Сбрасывает managed_path у записи истории, сохраняя прогресс просмотра."""
+        with self._lock:
+            key = _normalize_history_key(info_hash)
+            entry = self._state["history"].get(key)
+            if entry is not None and entry.get("managed_path"):
+                entry["managed_path"] = None
+                self._save()
+
     def save_torrent_copy(self, info_hash: str, raw_bytes: bytes) -> Path:
         """Сохраняет копию .torrent-файла в data/torrents для повторного запуска из истории."""
         with self._lock:

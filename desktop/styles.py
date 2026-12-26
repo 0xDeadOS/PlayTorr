@@ -82,6 +82,26 @@ QPushButton#actionTileBtn:hover {
 QPushButton#actionTileBtn:pressed {
     background: rgba(255,255,255,0.04);
 }
+QPushButton#filterChip {
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 13px;
+    color: #b8bfc9;
+    padding: 2px 11px;
+    min-height: 24px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#filterChip:hover {
+    background: rgba(255,255,255,0.10);
+    border-color: rgba(255,255,255,0.24);
+    color: #f2f4f8;
+}
+QPushButton#filterChip:checked {
+    background: rgba(56,189,248,0.18);
+    border-color: rgba(56,189,248,0.55);
+    color: #e0f2fe;
+}
 QPushButton#dangerBtn {
     background: rgba(239,68,68,0.12);
     border: 1px solid rgba(239,68,68,0.34);

@@ -413,7 +413,7 @@ class SettingsDialog(QDialog):
         ans = QMessageBox.question(
             self,
             "Очистка кэша",
-            "Удалить загруженные файлы раздач TorrentVideoP? Посторонние файлы в папке не затрагиваются.",
+            "Удалить загруженные файлы раздач PlayTorr? Посторонние файлы в папке не затрагиваются.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:

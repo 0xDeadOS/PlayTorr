@@ -1,4 +1,4 @@
-"""Точка входа нативного Windows-приложения TorrentVideoP (.exe)."""
+"""Точка входа нативного Windows-приложения PlayTorr (.exe)."""
 
 from __future__ import annotations
 
@@ -34,7 +34,13 @@ def _resolve_default_dirs(base_dir: Path) -> tuple[Path, Path]:
         return data_dir, download_dir
     except OSError:
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        fallback_root = Path(local_app) / "TorrentVideoP"
+        playtorr_root = Path(local_app) / "PlayTorr"
+        legacy_root = Path(local_app) / "TorrentVideoP"
+        # Подхватываем существующую папку TorrentVideoP, чтобы не потерять историю и кэш пользователя
+        if not playtorr_root.exists() and legacy_root.exists():
+            fallback_root = legacy_root
+        else:
+            fallback_root = playtorr_root
         return fallback_root / "data", fallback_root / "downloads"
 
 
@@ -125,7 +131,7 @@ def _start_single_instance_server(server_name: str, on_message) -> QLocalServer:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TorrentVideoP — торрент-видеоплеер")
+    parser = argparse.ArgumentParser(description="PlayTorr — торрент-видеоплеер")
     parser.add_argument("target", nargs="?", default=None, help=".torrent, magnet: или видеофайл")
     parser.add_argument("--self-test", action="store_true", help="Проверка запуска движков без блокировки")
     parser.add_argument("--data-dir", type=str, default=None, help="Папка настроек и истории")
@@ -140,13 +146,13 @@ def main() -> int:
     logger = logging.getLogger("torrentvideop.desktop")
 
     qt_app = QApplication(sys.argv[:1])
-    qt_app.setApplicationName("TorrentVideoP")
+    qt_app.setApplicationName("PlayTorr")
 
     ipc_server: QLocalServer | None = None
     if not args.self_test:
         server_name = _instance_server_name(data_dir)
         if _try_forward_to_running_instance(server_name, args.target):
-            logger.info("Передано существующему экземпляру TorrentVideoP: %s", args.target or "activate")
+            logger.info("Передано существующему экземпляру PlayTorr: %s", args.target or "activate")
             return 0
 
     from app import EmbeddedBackendServer

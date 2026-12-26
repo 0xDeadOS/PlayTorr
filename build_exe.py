@@ -1,4 +1,4 @@
-"""Сборка автономного Windows-приложения dist/TorrentVideoP/TorrentVideoP.exe."""
+"""Сборка автономного Windows-приложения dist/PlayTorr/PlayTorr.exe."""
 
 from __future__ import annotations
 
@@ -39,21 +39,24 @@ def prepare_icon() -> None:
 
 
 def _stop_running_dist_processes() -> None:
-    """Мягко закрывает запущенный TorrentVideoP.exe и его mpv.exe из dist/ перед пересборкой."""
-    dist_dir = str((PROJECT_ROOT / "dist" / "TorrentVideoP").resolve()).replace("'", "''")
+    """Мягко закрывает запущенные PlayTorr.exe / TorrentVideoP.exe и их mpv.exe из dist/ перед пересборкой."""
+    new_dir = str((PROJECT_ROOT / "dist" / "PlayTorr").resolve()).replace("'", "''")
+    old_dir = str((PROJECT_ROOT / "dist" / "TorrentVideoP").resolve()).replace("'", "''")
     ps_script = (
-        f"$dir = '{dist_dir}'; "
+        f"$dirs = @('{new_dir}', '{old_dir}'); "
         "$procs = Get-CimInstance Win32_Process | Where-Object { "
-        "  $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) "
+        "  $ep = $_.ExecutablePath; "
+        "  $ep -and ($dirs | Where-Object { $ep.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }) "
         "}; "
         "foreach ($p in $procs) { "
-        "  if ($p.Name -eq 'TorrentVideoP.exe') { "
+        "  if ($p.Name -in @('PlayTorr.exe', 'TorrentVideoP.exe')) { "
         "    $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue; "
         "    if ($gp) { $null = $gp.CloseMainWindow(); Start-Sleep -Milliseconds 600; } "
         "  } "
         "} "
         "$left = Get-CimInstance Win32_Process | Where-Object { "
-        "  $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) "
+        "  $ep = $_.ExecutablePath; "
+        "  $ep -and ($dirs | Where-Object { $ep.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }) "
         "}; "
         "foreach ($p in $left) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; } "
         "if ($left) { Start-Sleep -Milliseconds 400; }"
@@ -73,7 +76,7 @@ def run_pyinstaller() -> Path:
     ]
     print("Запуск PyInstaller:", " ".join(cmd))
     subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=True)
-    exe_path = PROJECT_ROOT / "dist" / "TorrentVideoP" / "TorrentVideoP.exe"
+    exe_path = PROJECT_ROOT / "dist" / "PlayTorr" / "PlayTorr.exe"
     if not exe_path.is_file():
         raise RuntimeError(f"Ожидаемый файл не создан: {exe_path}")
     return exe_path
@@ -112,9 +115,11 @@ def main() -> int:
     _stop_running_dist_processes()
     prepare_vendor_mpv()
     prepare_icon()
-    dist_app_dir = PROJECT_ROOT / "dist" / "TorrentVideoP"
+    dist_app_dir = PROJECT_ROOT / "dist" / "PlayTorr"
+    legacy_app_dir = PROJECT_ROOT / "dist" / "TorrentVideoP"
     backup_dir = PROJECT_ROOT / "dist" / ".user_backup_tmp"
-    preserved = _preserve_user_dirs(dist_app_dir, backup_dir)
+    src_user_dir = dist_app_dir if ((dist_app_dir / "data").exists() or (dist_app_dir / "downloads").exists()) else legacy_app_dir
+    preserved = _preserve_user_dirs(src_user_dir, backup_dir)
     try:
         exe_path = run_pyinstaller()
     finally:

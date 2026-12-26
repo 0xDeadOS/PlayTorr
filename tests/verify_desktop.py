@@ -262,8 +262,10 @@ def test_ui_geometry_and_icons() -> None:
             f"Футер должен показывать свободное место на диске, получено: '{win.lbl_footer_free.text()}'"
         )
 
-        f_done = work_dir / "Movie.Done.2024.mkv"
-        f_wip = work_dir / "Series.S01E03.mkv"
+        (work_dir / "movie_done").mkdir(parents=True, exist_ok=True)
+        (work_dir / "series_wip").mkdir(parents=True, exist_ok=True)
+        f_done = work_dir / "movie_done" / "Movie.Done.2024.mkv"
+        f_wip = work_dir / "series_wip" / "Series.S01E03.mkv"
         f_done.write_bytes(b"\x00" * 16)
         f_wip.write_bytes(b"\x00" * 16)
         k_done = local_history_key(f_done)
@@ -704,6 +706,77 @@ def test_auto_resume_and_history() -> None:
             assert any("Series" in lb for lb in labels), f"Нет .torrent в истории: {labels}"
             assert any("Movie" in lb and "Movie.mkv" not in lb for lb in labels), f"Нет локального файла (без .mkv) в истории: {labels}"
 
+            # Проверка единого брендинга PlayTorr
+            assert win.windowTitle() == "PlayTorr", f"Ожидался заголовок PlayTorr, получено: {win.windowTitle()}"
+
+            # Проверка группировки локальных сериалов и панели поиска/фильтров истории
+            series_dir = work_dir / "LocalShow"
+            series_dir.mkdir(parents=True, exist_ok=True)
+            ep1_f = series_dir / "LocalShow.S01E01.mkv"
+            ep2_f = series_dir / "LocalShow.S01E02.mkv"
+            ep1_f.write_bytes(b"\x00" * 1024)
+            ep2_f.write_bytes(b"\x00" * 1024)
+            backend.store.update_progress(
+                local_history_key(ep1_f),
+                ep1_f.name,
+                position_sec=120.0,
+                duration_sec=1200.0,
+                magnet_or_source=str(ep1_f.resolve()),
+                source_kind="local",
+            )
+            backend.store.update_progress(
+                local_history_key(ep2_f),
+                ep2_f.name,
+                position_sec=30.0,
+                duration_sec=1200.0,
+                magnet_or_source=str(ep2_f.resolve()),
+                source_kind="local",
+            )
+            win._refresh_history()
+            g_labels = [win.history_list.item(i).text() for i in range(win.history_list.count())]
+            local_show_cards = [lb for lb in g_labels if "LocalShow" in lb]
+            assert len(local_show_cards) == 1 and "2 сер." in local_show_cards[0], (
+                f"Локальный сериал должен группироваться в одну карточку: {g_labels}"
+            )
+
+            # Добавляем ещё записей до >= 5 и проверяем видимость поиска и чипов фильтра
+            for idx_m in range(3):
+                backend.store.update_progress(
+                    f"{idx_m + 1:040d}",
+                    f"MagnetRelease{idx_m}",
+                    position_sec=10.0,
+                    duration_sec=600.0,
+                    magnet_or_source=f"magnet:?xt=urn:btih:{idx_m + 1:040d}",
+                    source_kind="magnet",
+                )
+            win._refresh_history()
+            assert not win.history_filter_bar.isHidden(), "history_filter_bar должен быть виден при >= 5 записях"
+            win._history_filter_buttons["local"].setChecked(True)
+            app.processEvents()
+            f_local = [win.history_list.item(i).text() for i in range(win.history_list.count())]
+            assert len(f_local) == 2, f"Фильтр 'Локальные' вернул неверное число карточек: {f_local}"
+            win.history_search_input.setText("LocalShow")
+            app.processEvents()
+            assert win.history_list.count() == 1, "Поиск по истории не отфильтровал LocalShow"
+            win.history_search_input.clear()
+            win._history_filter_buttons["all"].setChecked(True)
+            app.processEvents()
+
+            # Проверка clear_managed_path (сохранение истории при сбросе пути на диске)
+            backend.store.update_progress(
+                "0" * 40,
+                "DiskCleanTest",
+                position_sec=45.0,
+                duration_sec=600.0,
+                magnet_or_source="magnet:?xt=urn:btih:" + "0" * 40,
+                source_kind="magnet",
+            )
+            backend.store._state["history"]["0" * 40]["managed_path"] = str(work_dir / "fake_dl")
+            backend.store.clear_managed_path("0" * 40)
+            cleaned_entry = backend.store.get_progress("0" * 40)
+            assert cleaned_entry is not None and cleaned_entry.get("managed_path") is None
+            assert cleaned_entry.get("position_sec") == 45.0
+
             # Проверка EpisodePickerDialog: видимые карточки строк и склонение подзаголовка
             from PySide6.QtWidgets import QLabel as _QLabel
             from desktop.dialogs import EpisodePickerDialog
@@ -762,7 +835,7 @@ def test_auto_resume_and_history() -> None:
                             "chapters": [{"start": 0.0, "end": 5.0, "title": "Заставка"}, {"start": 5.0, "end": 10.0, "title": "Серия 1"}],
                             "audio_tracks": [{"id": 1, "label": "1. Русский — LostFilm (EAC3 5.1)", "selected": True}],
                             "sub_tracks": [{"id": 1, "label": "1. Русский [Forced] (ASS)", "selected": False}],
-                            "episodes": [{"index": 0, "name": "Серия 1.mkv", "size_text": "1.2 ГБ", "status_text": "Загружено 30%", "watch_text": "на 05:33", "progress_pct": 30, "is_active": True}],
+                            "episodes": [{"index": 0, "name": "Серия 1.mkv", "size_text": "1.2 ГБ", "status_text": "Загружено 30%", "watch_text": "на 05:33", "watch_pct": 45, "watch_done": False, "progress_pct": 30, "is_active": True}],
                         }
                     )
                     real_mpv.send_osc_command("open-menu-audio")
@@ -783,6 +856,7 @@ def test_auto_resume_and_history() -> None:
                     real_mpv.send_osc_mouse("down", 0.5, 0.95, "left")
                     real_mpv.send_osc_mouse("up", 0.5, 0.95, "left")
                     real_mpv.send_osc_command("toggle-drawer")
+                    real_mpv.send_osc_command("toggle-help")
                     real_mpv.send_osc_command("reset-ui")
                     real_mpv.ping_osc("verify_mouse")
                     pong_deadline = time.monotonic() + 3.0
@@ -823,7 +897,7 @@ def test_auto_resume_and_history() -> None:
 
 
 def test_exe_self_test() -> None:
-    exe_path = PROJECT_ROOT / "dist" / "TorrentVideoP" / "TorrentVideoP.exe"
+    exe_path = PROJECT_ROOT / "dist" / "PlayTorr" / "PlayTorr.exe"
     if not exe_path.is_file():
         print("[6/7] Пропуск теста .exe (ещё не собран)")
         return

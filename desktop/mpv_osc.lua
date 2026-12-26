@@ -1,4 +1,4 @@
--- Нативный OSC-интерфейс TorrentVideoP внутри mpv (ASS / mp.assdraw)
+-- Нативный OSC-интерфейс PlayTorr внутри mpv (ASS / mp.assdraw)
 -- Совместим с Lua 5.1 / LuaJIT (без utf8.len и \x-экранирования).
 -- Поддерживает: двухслойный seekbar с картой торрента, Precise Seeking,
 -- всплывающие меню (Аудио/Субтитры/Скорость/Главы), кнопки ±10с,
@@ -55,6 +55,7 @@ local mouse_over_ui = false
 local drawer_open = false
 local drawer_scroll = 0
 local open_menu = nil -- "audio" | "sub" | "speed" | "chapters" | nil
+local help_open = false
 local menu_scroll = 0
 local seeking = false
 local seek_start_x = 0
@@ -87,6 +88,30 @@ local COL_CACHE = "A8AFB8"
 local COL_PLAYED = "FFFFFF"
 local COL_ACCENT = "E9A50E"      -- #0ea5e9 -> BGR
 local COL_ACCENT_SOFT = "F8BD38" -- #38bdf8 -> BGR
+local COL_GREEN = "99D334"       -- #34d399 -> BGR
+
+local function scroll_drawer_to_active()
+    local eps = state.episodes or {}
+    if #eps == 0 then
+        drawer_scroll = 0
+        return
+    end
+    local scale = math.max(0.75, math.min(1.4, osd_h / 720))
+    local bar_h = math.floor(74 * scale)
+    local bar_y = osd_h - bar_h
+    local row_h = math.floor(48 * scale)
+    local hdr_h = math.floor(34 * scale)
+    local max_vis = math.max(4, math.min(10, math.floor((bar_y - 40 - hdr_h) / row_h)))
+    local act_pos = 1
+    for i, ep in ipairs(eps) do
+        if ep.is_active == true then
+            act_pos = i
+            break
+        end
+    end
+    local max_scroll = math.max(0, #eps - max_vis)
+    drawer_scroll = math.max(0, math.min(max_scroll, act_pos - math.ceil(max_vis / 2)))
+end
 
 local function ass_escape(s)
     if not s then return "" end
@@ -956,7 +981,16 @@ local function render()
 
         draw_rounded_rect(lines, dx, dy, dw, dh, 10, COL_BAR_BG, 22, COL_WHITE, 205, 1)
         add_hitbox(dx, dy, dw, dh, "drawer-bg")
-        draw_text(lines, dx + 12, dy + hdr_h / 2, "Серии раздачи", 4, fs_main, COL_TEXT, true, 0)
+        local hdr_title = "Серии раздачи"
+        if #state.episodes > max_vis then
+            hdr_title = string.format(
+                "Серии (%d–%d из %d)",
+                drawer_scroll + 1,
+                math.min(#state.episodes, drawer_scroll + shown_rows),
+                #state.episodes
+            )
+        end
+        draw_text(lines, dx + 12, dy + hdr_h / 2, hdr_title, 4, fs_main, COL_TEXT, true, 0)
         local close_w = math.floor(32 * scale)
         local cx = dx + dw - close_w
         local h_close = (mx >= cx and mx <= dx + dw and my >= dy and my <= dy + hdr_h)
@@ -966,7 +1000,24 @@ local function render()
         draw_text(lines, cx + close_w / 2 - 1, dy + hdr_h / 2, "×", 5, fs_main, h_close and COL_WHITE or COL_MUTED, false, 0)
         add_hitbox(cx, dy, close_w, hdr_h, "close-drawer")
 
-        local name_chars = math.max(18, math.floor((dw - 30) / (fs_small * 0.56)))
+        if #state.episodes > max_vis then
+            local step = math.max(1, max_vis - 1)
+            local nav_w = math.floor(24 * scale)
+            local down_x = cx - nav_w - 2
+            local up_x = down_x - nav_w - 2
+            local can_up = drawer_scroll > 0
+            local can_down = drawer_scroll < max_scroll
+            local h_up = can_up and (mx >= up_x and mx <= up_x + nav_w and my >= dy and my <= dy + hdr_h)
+            local h_dn = can_down and (mx >= down_x and mx <= down_x + nav_w and my >= dy and my <= dy + hdr_h)
+            if h_up then draw_rounded_rect(lines, up_x + 1, dy + 5, nav_w - 2, hdr_h - 10, 5, COL_WHITE, 215) end
+            if h_dn then draw_rounded_rect(lines, down_x + 1, dy + 5, nav_w - 2, hdr_h - 10, 5, COL_WHITE, 215) end
+            draw_text(lines, up_x + nav_w / 2, dy + hdr_h / 2, "▲", 5, math.floor(10 * scale), can_up and (h_up and COL_WHITE or COL_TEXT) or COL_DIM, false, 0)
+            draw_text(lines, down_x + nav_w / 2, dy + hdr_h / 2, "▼", 5, math.floor(10 * scale), can_down and (h_dn and COL_WHITE or COL_TEXT) or COL_DIM, false, 0)
+            if can_up then add_hitbox(up_x, dy, nav_w, hdr_h, "drawer-page-up", step) end
+            if can_down then add_hitbox(down_x, dy, nav_w, hdr_h, "drawer-page-down", step) end
+        end
+
+        local name_chars = math.max(18, math.floor((dw - 46) / (fs_small * 0.56)))
         for i = 1, shown_rows do
             local ep = state.episodes[drawer_scroll + i]
             if ep then
@@ -980,17 +1031,24 @@ local function render()
                 end
                 local title_ep = utf8_truncate(string.format("%d. %s", (ep.index or 0) + 1, ep.name or ""), name_chars)
                 draw_text(lines, dx + 14, ry + math.floor(15 * scale), title_ep, 4, fs_small, is_act and COL_WHITE or COL_TEXT, is_act, 0)
+                if ep.watch_done == true then
+                    draw_text(lines, dx + dw - 14, ry + math.floor(15 * scale), "✓", 6, fs_small, COL_GREEN, true, 0)
+                end
                 local meta_parts = {}
                 if ep.size_text and ep.size_text ~= "" then meta_parts[#meta_parts + 1] = ep.size_text end
                 if ep.status_text and ep.status_text ~= "" then meta_parts[#meta_parts + 1] = ep.status_text end
                 if ep.watch_text and ep.watch_text ~= "" then meta_parts[#meta_parts + 1] = ep.watch_text end
                 local meta = table.concat(meta_parts, "  •  ")
-                draw_text(lines, dx + 14, ry + math.floor(31 * scale), utf8_truncate(meta, name_chars + 8), 4, math.floor(11 * scale), COL_MUTED, false, 0)
+                draw_text(lines, dx + 14, ry + math.floor(31 * scale), utf8_truncate(meta, name_chars + 10), 4, math.floor(11 * scale), COL_MUTED, false, 0)
                 local pct = math.max(0, math.min(100, tonumber(ep.progress_pct) or 0))
+                local wpct = math.max(0, math.min(100, tonumber(ep.watch_pct) or 0))
                 local pw = dw - 28
                 draw_rect(lines, dx + 14, ry + row_h - 9, pw, 3, COL_TRACK_BG, 140)
                 if pct > 0 then
-                    draw_rect(lines, dx + 14, ry + row_h - 9, pw * pct / 100, 3, COL_TORRENT, 0)
+                    draw_rect(lines, dx + 14, ry + row_h - 9, pw * pct / 100, 3, COL_TORRENT, 20)
+                end
+                if wpct > 0 then
+                    draw_rect(lines, dx + 14, ry + row_h - 10, pw * wpct / 100, 2, COL_WHITE, 10)
                 end
                 add_hitbox(dx + 6, ry, dw - 12, row_h - 4, "select-ep", ep.index)
             end
@@ -1068,6 +1126,65 @@ local function render()
         add_hitbox(bx, by, bw, th, "skip", state.skip_to)
     end
 
+    -- 7. Оверлей-шпаргалка горячих клавиш (? / F1)
+    if help_open then
+        local hw = math.min(math.floor(580 * scale), math.floor(osd_w - 40))
+        local hh = math.min(math.floor(340 * scale), math.floor(osd_h - 60))
+        local hx = math.floor((osd_w - hw) / 2)
+        local hy = math.floor((osd_h - hh) / 2)
+        draw_rounded_rect(lines, hx, hy, hw, hh, 12, COL_BAR_BG, 18, COL_WHITE, 190, 1)
+        add_hitbox(hx, hy, hw, hh, "help-bg")
+        local h_hdr = math.floor(38 * scale)
+        draw_text(lines, hx + 18, hy + h_hdr / 2, "Горячие клавиши", 4, fs_main, COL_TEXT, true, 0)
+        local cw = math.floor(34 * scale)
+        local hcx = hx + hw - cw
+        local h_close_hov = (mx >= hcx and mx <= hx + hw and my >= hy and my <= hy + h_hdr)
+        if h_close_hov then
+            draw_rounded_rect(lines, hcx + 2, hy + 5, cw - 6, h_hdr - 10, 6, COL_WHITE, 210)
+        end
+        draw_text(lines, hcx + cw / 2 - 1, hy + h_hdr / 2, "×", 5, fs_main, h_close_hov and COL_WHITE or COL_MUTED, false, 0)
+        add_hitbox(hcx, hy, cw, h_hdr, "close-help")
+        draw_rect(lines, hx + 14, hy + h_hdr, hw - 28, 1, COL_WHITE, 225)
+
+        local left_col = {
+            {"Space / K", "Пауза / Воспроизведение"},
+            {"← / →", "Перемотка ±5 с (Shift ±15 с)"},
+            {"J / L", "Перемотка ±10 с"},
+            {"0–9", "Прыжок на 0%–90%"},
+            {"Backspace", "Отмена перемотки"},
+            {"[ / ]", "Пред. / след. глава"},
+            {", / .", "Шаг на кадр назад / вперёд"},
+            {"N / P", "След. / пред. серия"},
+        }
+        local right_col = {
+            {"↑ / ↓", "Громкость ±5%"},
+            {"M", "Без звука"},
+            {"C", "Вкл. / выкл. субтитры"},
+            {"Z / X", "Сдвиг субтитров ±0.1 с"},
+            {"E", "Список серий"},
+            {"F / F11", "Полный экран"},
+            {"S / I", "Скриншот / Инфо о файле"},
+            {"H  •  ? / F1", "На главную / Эта справка"},
+        }
+        local row_step = math.floor((hh - h_hdr - 26) / 8)
+        local col_w = math.floor((hw - 44) / 2)
+        local fs_h = math.max(10, math.floor(11.5 * scale))
+        for i = 1, 8 do
+            local ry = hy + h_hdr + 16 + (i - 1) * row_step + row_step / 2
+            local l = left_col[i]
+            local r = right_col[i]
+            if l then
+                draw_text(lines, hx + 18, ry, l[1], 4, fs_h, COL_ACCENT_SOFT, true, 0)
+                draw_text(lines, hx + 18 + math.floor(96 * scale), ry, l[2], 4, fs_h, COL_TEXT, false, 0)
+            end
+            if r then
+                local rx = hx + 26 + col_w
+                draw_text(lines, rx, ry, r[1], 4, fs_h, COL_ACCENT_SOFT, true, 0)
+                draw_text(lines, rx + math.floor(96 * scale), ry, r[2], 4, fs_h, COL_TEXT, false, 0)
+            end
+        end
+    end
+
     overlay.data = table.concat(lines, "\n")
     overlay:update()
 end
@@ -1083,6 +1200,7 @@ end
 local function can_auto_hide()
     return (not paused)
         and (not drawer_open)
+        and (not help_open)
         and (open_menu == nil)
         and (not seeking)
         and (not vol_dragging)
@@ -1252,6 +1370,7 @@ end
 
 local function toggle_menu(kind)
     drawer_open = false
+    help_open = false
     menu_scroll = 0
     if open_menu == kind then
         open_menu = nil
@@ -1308,16 +1427,29 @@ local function on_mouse_down(btn, mx, my)
         elseif b.id == "go-home" then
             open_menu = nil
             drawer_open = false
+            help_open = false
             send_action("go-home")
         elseif b.id == "open-settings" then
             open_menu = nil
+            help_open = false
             send_action("open-settings")
         elseif b.id == "toggle-drawer" then
             open_menu = nil
+            help_open = false
             drawer_open = not drawer_open
+            if drawer_open then scroll_drawer_to_active() end
             bump_visibility()
         elseif b.id == "close-drawer" then
             drawer_open = false
+            bump_visibility()
+        elseif b.id == "drawer-page-up" then
+            drawer_scroll = math.max(0, drawer_scroll - (tonumber(b.data) or 4))
+            bump_visibility()
+        elseif b.id == "drawer-page-down" then
+            drawer_scroll = drawer_scroll + (tonumber(b.data) or 4)
+            bump_visibility()
+        elseif b.id == "close-help" then
+            help_open = false
             bump_visibility()
         elseif b.id == "select-ep" then
             drawer_open = false
@@ -1388,9 +1520,10 @@ local function on_mouse_down(btn, mx, my)
         return
     end
 
-    if open_menu or drawer_open then
+    if open_menu or drawer_open or help_open then
         open_menu = nil
         drawer_open = false
+        help_open = false
         bump_visibility()
         press_on_video = false
         return
@@ -1534,14 +1667,24 @@ mp.register_script_message("tvp-cmd", function(cmd)
         bump_visibility()
     elseif cmd == "toggle-drawer" then
         open_menu = nil
+        help_open = false
         drawer_open = not drawer_open
+        if drawer_open then scroll_drawer_to_active() end
+        bump_visibility()
+    elseif cmd == "toggle-help" then
+        open_menu = nil
+        drawer_open = false
+        help_open = not help_open
         bump_visibility()
     elseif cmd == "open-menu-audio" then
         toggle_menu("audio")
     elseif cmd == "open-menu-sub" then
         toggle_menu("sub")
     elseif cmd == "close-drawer" then
-        if open_menu then
+        if help_open then
+            help_open = false
+            bump_visibility()
+        elseif open_menu then
             open_menu = nil
             bump_visibility()
         elseif drawer_open then
@@ -1553,6 +1696,7 @@ mp.register_script_message("tvp-cmd", function(cmd)
     elseif cmd == "reset-ui" then
         open_menu = nil
         drawer_open = false
+        help_open = false
         seeking = false
         seek_precise_mode = false
         vol_dragging = false
@@ -1631,7 +1775,10 @@ for d = 0, 9 do
     end)
 end
 mp.add_forced_key_binding("ESC", "tvp-esc", function()
-    if open_menu then
+    if help_open then
+        help_open = false
+        bump_visibility()
+    elseif open_menu then
         open_menu = nil
         bump_visibility()
     elseif drawer_open then
@@ -1640,6 +1787,18 @@ mp.add_forced_key_binding("ESC", "tvp-esc", function()
     else
         send_action("exit-fullscreen")
     end
+end)
+mp.add_forced_key_binding("F1", "tvp-help-f1", function()
+    open_menu = nil
+    drawer_open = false
+    help_open = not help_open
+    bump_visibility()
+end)
+mp.add_forced_key_binding("?", "tvp-help-q", function()
+    open_menu = nil
+    drawer_open = false
+    help_open = not help_open
+    bump_visibility()
 end)
 mp.add_forced_key_binding("n", "tvp-next-ep", function() send_action("next-ep") end)
 mp.add_forced_key_binding("p", "tvp-prev-ep", function() send_action("prev-ep") end)
@@ -1652,12 +1811,15 @@ mp.add_forced_key_binding("BS", "tvp-undo", function() send_action("undo-seek") 
 mp.add_forced_key_binding("Ctrl+z", "tvp-undo2", function() send_action("undo-seek") end)
 mp.add_forced_key_binding("e", "tvp-ep-list", function()
     open_menu = nil
+    help_open = false
     drawer_open = not drawer_open
+    if drawer_open then scroll_drawer_to_active() end
     bump_visibility()
 end)
 mp.add_forced_key_binding("h", "tvp-home", function()
     open_menu = nil
     drawer_open = false
+    help_open = false
     send_action("go-home")
 end)
 mp.add_forced_key_binding("z", "tvp-sub-dec", function() send_action("sub-delay-delta", -0.1) end)
@@ -1675,12 +1837,15 @@ local RU_BINDINGS = {
     {"с", "tvp-ru-c", function() send_action("toggle-subs") end},
     {"у", "tvp-ru-e", function()
         open_menu = nil
+        help_open = false
         drawer_open = not drawer_open
+        if drawer_open then scroll_drawer_to_active() end
         bump_visibility()
     end},
     {"р", "tvp-ru-h", function()
         open_menu = nil
         drawer_open = false
+        help_open = false
         send_action("go-home")
     end},
     {"я", "tvp-ru-z", function() send_action("sub-delay-delta", -0.1) end},
