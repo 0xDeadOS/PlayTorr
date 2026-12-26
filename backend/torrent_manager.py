@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import os
 import re
 import time
 from collections import OrderedDict
@@ -96,9 +97,16 @@ def _parse_magnet_peers(magnet_uri: str) -> list[tuple[str, int]]:
 class TorrentManager:
     """Управляет одной активной раздачей с последовательной загрузкой по сериям."""
 
-    def __init__(self, download_dir: Path) -> None:
+    def __init__(self, download_dir: Path, resume_dir: Path | None = None) -> None:
         self.download_dir = Path(download_dir).resolve()
         self.download_dir.mkdir(parents=True, exist_ok=True)
+        self.resume_dir: Path | None = Path(resume_dir).resolve() if resume_dir else None
+        if self.resume_dir is not None:
+            self.resume_dir.mkdir(parents=True, exist_ok=True)
+        self._last_resume_save_at: float = 0.0
+        self._resume_save_event: asyncio.Event | None = None
+        self._last_partfile_recovery: float = 0.0
+        self._partfile_recoveries: int = 0
 
         settings = {
             "listen_interfaces": "0.0.0.0:6881,[::]:6881",
@@ -169,6 +177,11 @@ class TorrentManager:
         ]
 
     async def stop(self) -> None:
+        if self._handle and self._handle.is_valid():
+            try:
+                await self.save_resume_data_now(timeout=2.0)
+            except Exception as exc:
+                logger.debug("Не удалось сохранить fastresume при остановке: %s", exc)
         self._running = False
         for task in self._tasks:
             task.cancel()
@@ -185,6 +198,101 @@ class TorrentManager:
             except Exception:
                 pass
         self._handle = None
+
+    def _resume_path(self, info_hash: str) -> Path | None:
+        if self.resume_dir is None or not info_hash:
+            return None
+        return self.resume_dir / f"{info_hash.lower()}.fastresume"
+
+    def _write_resume_buf(self, info_hash: str, buf: bytes) -> None:
+        target = self._resume_path(info_hash)
+        if target is None or not buf:
+            return
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".fastresume.tmp")
+            tmp.write_bytes(buf)
+            os.replace(tmp, target)
+            logger.debug("Сохранён fastresume: %s (%d байт)", target.name, len(buf))
+        except Exception as exc:
+            logger.warning("Не удалось записать fastresume %s: %s", target, exc)
+
+    def _load_resume_params(self, info_hash: str | None) -> lt.add_torrent_params | None:
+        if not info_hash:
+            return None
+        path = self._resume_path(info_hash)
+        if path is None or not path.is_file():
+            return None
+        try:
+            raw = path.read_bytes()
+            if not raw:
+                return None
+            return lt.read_resume_data(raw)
+        except Exception as exc:
+            logger.warning("Не удалось прочитать fastresume %s: %s", path, exc)
+            return None
+
+    def clear_resume_data(self) -> None:
+        if self.resume_dir is None or not self.resume_dir.is_dir():
+            return
+        for p in self.resume_dir.glob("*.fastresume"):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def request_resume_save(self, flush: bool = False) -> bool:
+        if self.resume_dir is None or not self._handle or not self._handle.is_valid():
+            return False
+        try:
+            st = self._handle.status()
+            if not st.has_metadata:
+                return False
+            if st.state in (
+                lt.torrent_status.checking_files,
+                lt.torrent_status.checking_resume_data,
+            ):
+                return False
+            flags = lt.save_resume_flags_t.save_info_dict
+            if flush:
+                flags |= lt.save_resume_flags_t.flush_disk_cache
+            else:
+                flags |= lt.save_resume_flags_t.only_if_modified
+            self._handle.save_resume_data(flags)
+            self._last_resume_save_at = time.monotonic()
+            return True
+        except Exception as exc:
+            logger.debug("Ошибка запроса save_resume_data: %s", exc)
+            return False
+
+    async def save_resume_data_now(self, timeout: float = 2.0) -> bool:
+        if not self._running:
+            return False
+        ev = asyncio.Event()
+        self._resume_save_event = ev
+        try:
+            if not self.request_resume_save(flush=True):
+                return False
+            await asyncio.wait_for(ev.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            if self._resume_save_event is ev:
+                self._resume_save_event = None
+
+    async def _wait_resume_check(self, timeout: float = 0.5) -> None:
+        if not self._handle or not self._handle.is_valid():
+            return
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                st = self._handle.status()
+                if st.state != lt.torrent_status.checking_resume_data:
+                    return
+            except Exception:
+                return
+            await asyncio.sleep(0.01)
 
     def set_download_dir(self, new_dir: Path) -> None:
         self.download_dir = Path(new_dir).resolve()
@@ -259,10 +367,44 @@ class TorrentManager:
                     elif isinstance(alert, lt.metadata_received_alert):
                         if self._handle and alert.handle == self._handle and not self._metadata_processed:
                             await self._on_metadata_ready(preferred_file_index=self._preferred_file_index)
+                    elif isinstance(alert, lt.save_resume_data_alert):
+                        ih = _extract_info_hash(alert.handle)
+                        try:
+                            buf = bytes(lt.write_resume_data_buf(alert.params))
+                            self._write_resume_buf(ih, buf)
+                        except Exception as exc:
+                            logger.warning("Ошибка сериализации fastresume: %s", exc)
+                        if self._resume_save_event is not None:
+                            self._resume_save_event.set()
+                    elif isinstance(alert, lt.save_resume_data_failed_alert):
+                        logger.debug("save_resume_data_failed: %s", alert.error.message())
+                        if self._resume_save_event is not None:
+                            self._resume_save_event.set()
                     elif isinstance(alert, lt.torrent_error_alert):
                         if self._handle and alert.handle == self._handle:
-                            self._error_message = alert.error.message()
-                            logger.warning("Ошибка торрента: %s", self._error_message)
+                            msg = alert.error.message()
+                            logger.warning("Ошибка торрента: %s", msg)
+                            now_m = time.monotonic()
+                            if (
+                                "part file" in msg.lower()
+                                and self._partfile_recoveries < 5
+                                and (now_m - self._last_partfile_recovery) >= 3.0
+                            ):
+                                self._last_partfile_recovery = now_m
+                                self._partfile_recoveries += 1
+                                try:
+                                    self._error_message = None
+                                    self._handle.clear_error()
+                                    if self._active_file_index is not None:
+                                        self._handle.file_priority(self._active_file_index, 1)
+                                    self._apply_sliding_window(self._cursor_piece, force_clear=True)
+                                    self._handle.resume()
+                                    logger.info("Авто-восстановление торрента после partfile-ошибки (#%d)", self._partfile_recoveries)
+                                except Exception as exc:
+                                    logger.warning("Не удалось восстановить торрент: %s", exc)
+                                    self._error_message = msg
+                            else:
+                                self._error_message = msg
             except Exception as exc:
                 logger.debug("Исключение в _alert_loop: %s", exc)
             await asyncio.sleep(0.05)
@@ -277,6 +419,21 @@ class TorrentManager:
                     elif self._metadata_processed and self._active_file_index is not None:
                         # Регулярно подвигаем скользящее окно вперёд от текущего курсора
                         self._apply_sliding_window(self._cursor_piece, force_clear=False)
+                        # Периодически сохраняем fastresume (раз в 15 секунд)
+                        if (
+                            self.resume_dir is not None
+                            and time.monotonic() - self._last_resume_save_at >= 15.0
+                            and status.state
+                            not in (
+                                lt.torrent_status.checking_files,
+                                lt.torrent_status.checking_resume_data,
+                            )
+                        ):
+                            try:
+                                if self._handle.need_save_resume_data():
+                                    self.request_resume_save(flush=False)
+                            except Exception:
+                                pass
             except Exception as exc:
                 logger.debug("Исключение в _maintenance_loop: %s", exc)
             await asyncio.sleep(0.25)
@@ -316,16 +473,37 @@ class TorrentManager:
         if not magnet_uri.lower().startswith("magnet:"):
             raise ValueError("Ссылка должна начинаться с magnet:")
 
+        await self.save_resume_data_now(timeout=1.5)
         self._clear_active_torrent()
         self._preferred_file_index = preferred_file_index
-        params = lt.parse_magnet_uri(magnet_uri)
+
+        ih = extract_info_hash_from_magnet(magnet_uri)
+        resume_params = self._load_resume_params(ih)
+        used_fastresume = False
+        if resume_params is not None and resume_params.ti is not None:
+            params = resume_params
+            used_fastresume = True
+        else:
+            params = lt.parse_magnet_uri(magnet_uri)
+
         params.save_path = str(self.download_dir)
         params.flags |= lt.torrent_flags.sequential_download | lt.torrent_flags.default_dont_download
+        params.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
         self._save_path = self.download_dir
         self._source_label = magnet_uri
 
         self._handle = self._session.add_torrent(params)
         self._info_hash = _extract_info_hash(self._handle)
+        if used_fastresume:
+            await self._wait_resume_check()
+        try:
+            st_init = self._handle.status()
+            if st_init.errc.value() != 0 or (st_init.flags & lt.torrent_flags.paused):
+                self._error_message = None
+                self._handle.clear_error()
+                self._handle.resume()
+        except Exception:
+            pass
 
         # Подключаем локальных пиров, если указаны через x.pe
         for host, port in _parse_magnet_peers(magnet_uri):
@@ -355,19 +533,38 @@ class TorrentManager:
             raise ValueError("Не удалось разобрать .torrent файл")
 
         ti = lt.torrent_info(decoded)
+        ih = extract_info_hash_from_torrent_bytes(raw_bytes)
+        await self.save_resume_data_now(timeout=1.5)
         self._clear_active_torrent()
         self._preferred_file_index = preferred_file_index
 
-        params = lt.add_torrent_params()
+        resume_params = self._load_resume_params(ih)
+        used_fastresume = False
+        if resume_params is not None:
+            params = resume_params
+            used_fastresume = True
+        else:
+            params = lt.add_torrent_params()
         params.ti = ti
         params.save_path = str(self.download_dir)
         params.flags |= lt.torrent_flags.sequential_download | lt.torrent_flags.default_dont_download
+        params.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
         self._save_path = self.download_dir
         self._source_label = source_name
 
         self._handle = self._session.add_torrent(params)
         self._info_hash = _extract_info_hash(self._handle)
         self._torrent_info = ti
+        if used_fastresume:
+            await self._wait_resume_check()
+        try:
+            st_init = self._handle.status()
+            if st_init.errc.value() != 0 or (st_init.flags & lt.torrent_flags.paused):
+                self._error_message = None
+                self._handle.clear_error()
+                self._handle.resume()
+        except Exception:
+            pass
 
         if extra_peers:
             for host, port in extra_peers:
@@ -496,16 +693,48 @@ class TorrentManager:
         # Включаем нативный последовательный режим, чтобы libtorrent не использовал rarest-first
         self._handle.set_flags(lt.torrent_flags.sequential_download)
 
-        # Жёсткий горизонт: ВСЕМ видеофайлам (включая активный!) ставим файловый приоритет 0,
-        # а затем открываем через piece_priority только узкий фронт подряд от курсора просмотра.
-        # Так ни один личер из роя не сможет прислать случайный кусок из середины/конца серии.
+        # Держим file_priority >= 1 для активной серии и всех файлов, где уже есть скачанные байты:
+        # иначе libtorrent 2.x перекладывает пограничные куски в .parts partfile и может остановить торрент ошибкой.
+        # Жёсткий последовательный горизонт задаём ниже через prioritize_pieces (не сбрасывая file_priority).
+        try:
+            file_prog = list(self._handle.file_progress())
+        except Exception:
+            file_prog = []
+
         prios = [0] * fs.num_files()
+        for i in range(len(prios)):
+            if i == file_index:
+                prios[i] = 1
+            elif i < len(file_prog) and file_prog[i] > 0:
+                prios[i] = 1
         for sub in episode.get("subtitles", []):
             sub_idx = int(sub["file_index"])
             if 0 <= sub_idx < len(prios):
                 prios[sub_idx] = 7
 
         self._handle.prioritize_files(prios)
+
+        # Обнуляем приоритеты всех кусков (кроме субтитров активной серии), сохраняя file_priority >= 1
+        num_pieces = int(self._torrent_info.num_pieces())
+        piece_prios = [0] * num_pieces
+        for sub in episode.get("subtitles", []):
+            sub_idx = int(sub["file_index"])
+            sub_size = int(sub["size"])
+            if sub_size > 0:
+                sub_first = int(self._torrent_info.map_file(sub_idx, 0, 1).piece)
+                sub_last = int(self._torrent_info.map_file(sub_idx, max(0, sub_size - 1), 1).piece)
+                for p in range(max(0, sub_first), min(num_pieces, sub_last + 1)):
+                    piece_prios[p] = 7
+        self._handle.prioritize_pieces(piece_prios)
+
+        try:
+            st_cur = self._handle.status()
+            if st_cur.errc.value() != 0 or (st_cur.flags & lt.torrent_flags.paused):
+                self._error_message = None
+                self._handle.clear_error()
+                self._handle.resume()
+        except Exception:
+            pass
 
         self._active_episode_index = episode_index
         self._active_file_index = file_index
@@ -739,6 +968,13 @@ class TorrentManager:
                 if next_size > 0:
                     next_first = int(self._torrent_info.map_file(next_fi, 0, 1).piece)
                     next_last = int(self._torrent_info.map_file(next_fi, max(0, next_size - 1), 1).piece)
+                    if self._handle.file_priority(next_fi) == 0:
+                        self._handle.file_priority(next_fi, 1)
+                        # file_priority(1) включает все куски файла — сразу обнуляем их,
+                        # ниже desired откроет только префетч-окно и хвост.
+                        for p in range(next_first, next_last + 1):
+                            if not self._handle.have_piece(p):
+                                self._handle.piece_priority(p, 0)
                     prefetch_limit = max(2, min(16, (32 * 1024 * 1024 + piece_len - 1) // piece_len))
                     prefetched_any = False
                     pf_count = 0

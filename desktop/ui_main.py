@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import tempfile
@@ -148,91 +149,94 @@ class ElidedLabel(QLabel):
 
 APP_QSS = """
 QMainWindow, QDialog {
-    background: #090d14;
-    color: #eef2f7;
+    background: #0d0e11;
+    color: #f2f4f8;
     font-family: "Segoe UI", system-ui, sans-serif;
 }
 QLabel {
-    color: #eef2f7;
+    color: #f2f4f8;
 }
 QLineEdit {
-    background: #0d1320;
-    color: #f1f5f9;
-    border: 1px solid rgba(255,255,255,0.11);
-    border-radius: 10px;
-    padding: 0 13px;
-    height: 40px;
+    background: #0b0c0f;
+    color: #f2f4f8;
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 6px;
+    padding: 0 12px;
+    height: 38px;
     font-size: 13px;
-    selection-background-color: rgba(56,189,248,0.35);
+    selection-background-color: rgba(6,182,212,0.35);
 }
 QLineEdit:focus {
-    border-color: #38bdf8;
-    background: #101726;
+    border-color: rgba(255,255,255,0.42);
+    background: #0f1115;
 }
 QPushButton {
-    background: rgba(24,32,48,225);
-    color: #e2e8f0;
-    border: 1px solid rgba(255,255,255,0.09);
-    border-radius: 9px;
+    background: rgba(255,255,255,0.06);
+    color: #f2f4f8;
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 6px;
     padding: 6px 14px;
     font-size: 13px;
     font-weight: 600;
 }
 QPushButton:hover {
-    background: rgba(34,45,66,240);
-    border-color: rgba(56,189,248,0.40);
+    background: rgba(255,255,255,0.13);
+    border-color: rgba(255,255,255,0.28);
     color: #ffffff;
 }
 QPushButton:pressed {
-    background: rgba(18,24,38,245);
+    background: rgba(255,255,255,0.04);
 }
 QPushButton:disabled {
-    color: #475569;
+    color: #5a606c;
     background: transparent;
-    border-color: rgba(255,255,255,0.04);
+    border-color: rgba(255,255,255,0.05);
 }
 QPushButton#primaryBtn {
-    background: #0ea5e9;
-    border-color: #0ea5e9;
-    color: #ffffff;
-    border-radius: 10px;
+    background: #f2f4f8;
+    border: 1px solid #f2f4f8;
+    color: #0d0e11;
+    border-radius: 6px;
     padding: 0 18px;
+    font-weight: 700;
 }
 QPushButton#primaryBtn:hover {
-    background: #38bdf8;
-    border-color: #38bdf8;
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #000000;
 }
 QPushButton#primaryBtn:pressed {
-    background: #0284c7;
-    border-color: #0284c7;
+    background: #d4d8e0;
+    border-color: #d4d8e0;
 }
 QPushButton#actionTileBtn {
-    background: #151d2e;
-    border: 1px solid rgba(255,255,255,0.09);
-    border-radius: 11px;
-    color: #e2e8f0;
-    min-height: 40px;
-    padding: 0 16px;
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px;
+    color: #e6e9ef;
+    min-height: 38px;
+    padding: 0 14px;
     font-size: 13px;
     font-weight: 600;
 }
 QPushButton#actionTileBtn:hover {
-    background: #1c273d;
-    border-color: rgba(56,189,248,0.45);
+    background: rgba(255,255,255,0.11);
+    border-color: rgba(255,255,255,0.26);
     color: #ffffff;
 }
 QPushButton#actionTileBtn:pressed {
-    background: #111827;
+    background: rgba(255,255,255,0.04);
 }
 QPushButton#dangerBtn {
-    background: rgba(244,63,94,0.14);
-    border-color: rgba(244,63,94,0.38);
-    color: #fda4af;
+    background: rgba(239,68,68,0.12);
+    border: 1px solid rgba(239,68,68,0.34);
+    border-radius: 6px;
+    color: #fca5a5;
 }
 QPushButton#dangerBtn:hover {
-    background: rgba(244,63,94,0.26);
-    border-color: rgba(244,63,94,0.62);
-    color: #ffe4e6;
+    background: rgba(239,68,68,0.22);
+    border-color: rgba(239,68,68,0.58);
+    color: #fee2e2;
 }
 QPushButton#ghostBtn {
     background: rgba(255,255,255,0.07);
@@ -410,9 +414,9 @@ QWidget#popoverScrollContent {
     background: transparent;
 }
 QFrame#sectionCard {
-    background: #111726;
-    border: 1px solid rgba(255,255,255,0.08);
-    border-radius: 12px;
+    background: #14161a;
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 8px;
 }
 QSlider::groove:horizontal {
     height: 4px;
@@ -446,20 +450,20 @@ QListWidget {
     padding: 2px;
 }
 QListWidget#historyList::item {
-    background: #111726;
-    border: 1px solid rgba(255,255,255,0.07);
-    border-radius: 12px;
-    margin-bottom: 7px;
+    background: #14161a;
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 8px;
+    margin-bottom: 6px;
     padding: 0;
     color: transparent;
 }
 QListWidget#historyList::item:hover {
-    background: #161f33;
-    border-color: rgba(56,189,248,0.42);
+    background: #1b1e24;
+    border-color: rgba(255,255,255,0.24);
 }
 QListWidget#historyList::item:selected {
-    background: #18233a;
-    border-color: rgba(56,189,248,0.65);
+    background: #20242c;
+    border-color: rgba(255,255,255,0.36);
 }
 QListWidget#episodesList::item {
     background: rgba(20,27,42,190);
@@ -478,14 +482,14 @@ QListWidget#episodesList::item:selected {
     border-color: rgba(56,189,248,0.72);
 }
 QProgressBar#cardProg {
-    background: rgba(255,255,255,0.10);
+    background: rgba(255,255,255,0.14);
     border: none;
     border-radius: 1px;
     max-height: 3px;
     min-height: 3px;
 }
 QProgressBar#cardProg::chunk {
-    background: #38bdf8;
+    background: #f2f4f8;
     border-radius: 1px;
 }
 QProgressBar#epProg {
@@ -522,29 +526,29 @@ QScrollBar:horizontal {
     background: transparent;
 }
 QCheckBox {
-    color: #e2e8f0;
+    color: #e6e9ef;
     spacing: 8px;
     font-size: 13px;
 }
 QCheckBox::indicator {
     width: 16px;
     height: 16px;
-    border-radius: 5px;
-    border: 1px solid rgba(255,255,255,0.20);
-    background: #0d1320;
+    border-radius: 4px;
+    border: 1px solid rgba(255,255,255,0.24);
+    background: #0b0c0f;
 }
 QCheckBox::indicator:hover {
-    border-color: rgba(56,189,248,0.60);
+    border-color: rgba(255,255,255,0.50);
 }
 QCheckBox::indicator:checked {
-    background: #0ea5e9;
-    border-color: #38bdf8;
+    background: #06b6d4;
+    border-color: #22d3ee;
 }
 QToolTip {
-    background: #101624;
-    color: #eef2f7;
-    border: 1px solid rgba(255,255,255,0.16);
-    border-radius: 7px;
+    background: #14161a;
+    color: #f2f4f8;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 6px;
     padding: 5px 9px;
     font-size: 12px;
 }
@@ -570,18 +574,18 @@ class HistoryItemWidget(QWidget):
         row.setContentsMargins(12, 10, 14, 10)
         row.setSpacing(12)
 
-        badge_icon_name, badge_bg, badge_fg = {
-            "torrent_file": ("file_torrent", "rgba(56,189,248,0.14)", "#38bdf8"),
-            "magnet": ("magnet", "rgba(167,139,250,0.16)", "#c4b5fd"),
-            "local": ("folder_video", "rgba(52,211,153,0.14)", "#6ee7b7"),
-        }.get(kind, ("folder_video", "rgba(148,163,184,0.14)", "#cbd5e1"))
+        badge_icon_name = {
+            "torrent_file": "file_torrent",
+            "magnet": "magnet",
+            "local": "folder_video",
+        }.get(kind, "folder_video")
 
         icon_box = QLabel()
-        icon_box.setFixedSize(36, 36)
+        icon_box.setFixedSize(34, 34)
         icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_box.setPixmap(svg_pixmap(badge_icon_name, size=18, color=badge_fg))
+        icon_box.setPixmap(svg_pixmap(badge_icon_name, size=17, color="#d4d8e0"))
         icon_box.setStyleSheet(
-            f"background: {badge_bg}; border-radius: 9px; border: 1px solid rgba(255,255,255,0.06);"
+            "background: rgba(255,255,255,0.06); border-radius: 6px; border: 1px solid rgba(255,255,255,0.10);"
         )
         _make_mouse_transparent(icon_box)
         row.addWidget(icon_box)
@@ -591,12 +595,12 @@ class HistoryItemWidget(QWidget):
         col.setSpacing(3)
 
         lbl_title = ElidedLabel(title, elide_mode=Qt.TextElideMode.ElideMiddle)
-        lbl_title.setStyleSheet("font-size: 13px; font-weight: 700; color: #f1f5f9;")
+        lbl_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #f2f4f8;")
         _make_mouse_transparent(lbl_title)
         col.addWidget(lbl_title)
 
         lbl_sub = ElidedLabel(subtitle, elide_mode=Qt.TextElideMode.ElideRight)
-        lbl_sub.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        lbl_sub.setStyleSheet("font-size: 11px; color: #8f96a3;")
         _make_mouse_transparent(lbl_sub)
         col.addWidget(lbl_sub)
 
@@ -614,8 +618,10 @@ class HistoryItemWidget(QWidget):
         play_hint = QLabel()
         play_hint.setFixedSize(28, 28)
         play_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        play_hint.setPixmap(svg_pixmap("play", size=14, color="#7dd3fc"))
-        play_hint.setStyleSheet("background: rgba(56,189,248,0.12); border-radius: 14px;")
+        play_hint.setPixmap(svg_pixmap("play", size=13, color="#f2f4f8"))
+        play_hint.setStyleSheet(
+            "background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.10); border-radius: 6px;"
+        )
         _make_mouse_transparent(play_hint)
         row.addWidget(play_hint)
 
@@ -710,7 +716,7 @@ class SettingsDialog(QDialog):
 
         # Заголовок окна
         hdr = QLabel("Настройки и кэш")
-        hdr.setStyleSheet("font-size: 17px; font-weight: 700; color: #f8fafc;")
+        hdr.setStyleSheet("font-size: 17px; font-weight: 700; color: #f2f4f8;")
         layout.addWidget(hdr)
 
         # Карточка 1: Загрузки и поведение
@@ -721,20 +727,20 @@ class SettingsDialog(QDialog):
         dl_l.setSpacing(10)
 
         sec1 = QLabel("Загрузки и поведение")
-        sec1.setStyleSheet("font-size: 12px; font-weight: 700; color: #7dd3fc; border: none; background: transparent;")
+        sec1.setStyleSheet("font-size: 12px; font-weight: 700; color: #b8bfc9; border: none; background: transparent;")
         dl_l.addWidget(sec1)
 
         lbl_dir = QLabel("Папка для загрузок:")
-        lbl_dir.setStyleSheet("color: #94a3b8; font-size: 12px; border: none; background: transparent;")
+        lbl_dir.setStyleSheet("color: #8f96a3; font-size: 12px; border: none; background: transparent;")
         dl_l.addWidget(lbl_dir)
 
         dir_row = QHBoxLayout()
         dir_row.setSpacing(8)
         self.dir_input = QLineEdit(str(settings.get("download_dir", "")))
         btn_browse = QPushButton("Обзор…")
-        btn_browse.setIcon(svg_icon("folder_open", size=15, color="#cbd5e1", active_color="#ffffff"))
+        btn_browse.setIcon(svg_icon("folder_open", size=15, color="#d4d8e0", active_color="#ffffff"))
         btn_browse.setIconSize(QSize(15, 15))
-        btn_browse.setMinimumHeight(40)
+        btn_browse.setMinimumHeight(38)
         btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_browse.clicked.connect(self._browse_dir)
         dir_row.addWidget(self.dir_input, 1)
@@ -761,9 +767,9 @@ class SettingsDialog(QDialog):
         cc_txt = QVBoxLayout()
         cc_txt.setSpacing(2)
         sec2 = QLabel("Кэш на диске")
-        sec2.setStyleSheet("font-size: 12px; font-weight: 700; color: #7dd3fc; border: none; background: transparent;")
+        sec2.setStyleSheet("font-size: 12px; font-weight: 700; color: #b8bfc9; border: none; background: transparent;")
         self.cache_lbl = QLabel()
-        self.cache_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #f1f5f9; border: none; background: transparent;")
+        self.cache_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #f2f4f8; border: none; background: transparent;")
         cc_txt.addWidget(sec2)
         cc_txt.addWidget(self.cache_lbl)
         self._refresh_cache_size()
@@ -1445,6 +1451,94 @@ class OverlayHUD(QWidget):
         self.main_window.keyPressEvent(event)
 
 
+class VideoSurface(QWidget):
+    """Поверхность вывода видео mpv (--wid), пробрасывающая мышь и клавиши в Lua-OSC."""
+
+    def __init__(self, main_window: MainWindow) -> None:
+        super().__init__(main_window)
+        self.main_window = main_window
+        self._last_move_ts = 0.0
+        self._left_down = False
+        self.setStyleSheet("background: #000000;")
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAcceptDrops(True)
+
+    def _norm(self, pos) -> tuple[float, float]:
+        w = max(1, self.width())
+        h = max(1, self.height())
+        nx = max(0.0, min(1.0, float(pos.x()) / w))
+        ny = max(0.0, min(1.0, float(pos.y()) / h))
+        return nx, ny
+
+    def _osc_active(self) -> bool:
+        return bool(self.main_window._native_osc and self.main_window._mode == "player")
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._osc_active():
+            self.unsetCursor()
+            import time as _time
+            now = _time.monotonic()
+            if self._left_down or (now - self._last_move_ts) >= 0.016:
+                self._last_move_ts = now
+                nx, ny = self._norm(event.position())
+                self.main_window.mpv.send_osc_mouse("move", nx, ny)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._osc_active():
+            self.setFocus()
+            self.unsetCursor()
+            nx, ny = self._norm(event.position())
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._left_down = True
+                self.main_window.mpv.send_osc_mouse("down", nx, ny, "left")
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.main_window.mpv.send_osc_mouse("down", nx, ny, "right")
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._osc_active():
+            nx, ny = self._norm(event.position())
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._left_down = False
+                self.main_window.mpv.send_osc_mouse("up", nx, ny, "left")
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.main_window.mpv.send_osc_mouse("up", nx, ny, "right")
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if self._osc_active() and event.button() == Qt.MouseButton.LeftButton:
+            nx, ny = self._norm(event.position())
+            self.main_window.mpv.send_osc_mouse("dbl", nx, ny, "left")
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._osc_active():
+            nx, ny = self._norm(event.position())
+            delta = "1" if event.angleDelta().y() > 0 else "-1"
+            self.main_window.mpv.send_osc_mouse("wheel", nx, ny, delta)
+            return
+        super().wheelEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._left_down = False
+        self.unsetCursor()
+        if self._osc_active():
+            self.main_window.mpv.send_osc_mouse("leave", -1.0, -1.0)
+        super().leaveEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        self.main_window.dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.main_window.dropEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        self.main_window.keyPressEvent(event)
+
+
 class MainWindow(QMainWindow):
     """Главное нативное окно TorrentVideoP."""
 
@@ -1480,7 +1574,10 @@ class MainWindow(QMainWindow):
         self._sub_tracks: list[dict[str, Any]] = []
         self._audio_wish: dict[str, Any] | None = None
         self._sub_wish: dict[str, Any] | str | None = None
-        self._wish_applied_for_key = ""
+        self._file_loaded_for_key = ""
+        self._audio_wish_applied_key = ""
+        self._sub_wish_applied_key = ""
+        self._current_media_url = ""
         self._aniskip_queried_for: set[str] = set()
         self._attached_torrent_subs: set[tuple[str, int]] = set()
         self._skip_dismissed_idx = -1
@@ -1493,14 +1590,27 @@ class MainWindow(QMainWindow):
         self._next_ep_countdown = 0
         self._temp_subs_dir = Path(tempfile.gettempdir()) / "torrentvideop_subs"
 
+        # Режим нативного OSC внутри mpv (desktop/mpv_osc.lua)
+        self._native_osc = True
+        self._last_osc_json = ""
+        self._osc_buffer_text = ""
+        self._osc_resume_text = ""
+        self._osc_skip_label = ""
+        self._osc_skip_to = 0.0
+        self._osc_next_ep_text = ""
+        self._osc_title = ""
+        self._osc_speed_text = ""
+        self._osc_peers_text = ""
+        self._osc_prog_text = ""
+        self._osc_hw_text = ""
+        self._osc_ranges: list[list[float]] = []
+
         # Центральный стек: Стартовый экран | Видеоповерхность
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
 
         self._build_start_view()
-        self.video_surface = QWidget()
-        self.video_surface.setStyleSheet("background: #000000;")
-        self.video_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.video_surface = VideoSurface(self)
         self.video_surface.installEventFilter(self)
         self.stack.addWidget(self.video_surface)
 
@@ -1558,18 +1668,18 @@ class MainWindow(QMainWindow):
         hdr_row = QHBoxLayout()
         hdr_row.setSpacing(12)
         hdr_icon = QLabel()
-        hdr_icon.setPixmap(svg_pixmap("brand_play", size=38, color="#38bdf8"))
+        hdr_icon.setPixmap(svg_pixmap("brand_play", size=34, color="#f2f4f8"))
         brand_col = QVBoxLayout()
         brand_col.setSpacing(1)
         hdr_text = QLabel("TorrentVideoP")
-        hdr_text.setStyleSheet("font-size: 24px; font-weight: 800; color: #f8fafc; letter-spacing: -0.4px;")
+        hdr_text.setStyleSheet("font-size: 22px; font-weight: 700; color: #f2f4f8; letter-spacing: -0.3px;")
         sub = QLabel("Встроенный mpv  •  4K HEVC / HDR  •  Последовательный стриминг")
-        sub.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        sub.setStyleSheet("font-size: 12px; color: #8f96a3;")
         brand_col.addWidget(hdr_text)
         brand_col.addWidget(sub)
 
         btn_settings = QPushButton("Настройки")
-        btn_settings.setIcon(svg_icon("settings", size=15, color="#cbd5e1", active_color="#ffffff"))
+        btn_settings.setIcon(svg_icon("settings", size=15, color="#d4d8e0", active_color="#ffffff"))
         btn_settings.setIconSize(QSize(15, 15))
         btn_settings.setMinimumHeight(34)
         btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1583,11 +1693,11 @@ class MainWindow(QMainWindow):
         # Карточка открытия источника
         card = QFrame()
         card.setStyleSheet(
-            "QFrame { background: #111726; border: 1px solid rgba(255,255,255,0.09);"
-            " border-radius: 16px; }"
+            "QFrame { background: #14161a; border: 1px solid rgba(255,255,255,0.10);"
+            " border-radius: 8px; }"
         )
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(22, 22, 22, 18)
+        cl.setContentsMargins(18, 18, 18, 14)
         cl.setSpacing(12)
 
         row = QHBoxLayout()
@@ -1597,9 +1707,9 @@ class MainWindow(QMainWindow):
         self.start_magnet_input.returnPressed.connect(self._on_start_magnet)
         btn_go = QPushButton("Смотреть")
         btn_go.setObjectName("primaryBtn")
-        btn_go.setIcon(svg_icon("play", size=14, color="#ffffff", active_color="#ffffff"))
+        btn_go.setIcon(svg_icon("play", size=14, color="#0d0e11", active_color="#000000"))
         btn_go.setIconSize(QSize(14, 14))
-        btn_go.setMinimumHeight(40)
+        btn_go.setMinimumHeight(38)
         btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_go.clicked.connect(self._on_start_magnet)
         row.addWidget(self.start_magnet_input, 1)
@@ -1610,14 +1720,14 @@ class MainWindow(QMainWindow):
         btn_row.setSpacing(10)
         btn_open_torrent = QPushButton("Открыть .torrent файл")
         btn_open_torrent.setObjectName("actionTileBtn")
-        btn_open_torrent.setIcon(svg_icon("file_torrent", size=16, color="#38bdf8", active_color="#7dd3fc"))
+        btn_open_torrent.setIcon(svg_icon("file_torrent", size=16, color="#d4d8e0", active_color="#ffffff"))
         btn_open_torrent.setIconSize(QSize(16, 16))
         btn_open_torrent.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_torrent.clicked.connect(self._pick_torrent_file)
 
         btn_open_video = QPushButton("Локальное видео")
         btn_open_video.setObjectName("actionTileBtn")
-        btn_open_video.setIcon(svg_icon("folder_video", size=16, color="#6ee7b7", active_color="#a7f3d0"))
+        btn_open_video.setIcon(svg_icon("folder_video", size=16, color="#d4d8e0", active_color="#ffffff"))
         btn_open_video.setIconSize(QSize(16, 16))
         btn_open_video.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_video.clicked.connect(self._pick_local_video)
@@ -1628,7 +1738,7 @@ class MainWindow(QMainWindow):
 
         hint = QLabel("Или перетащите .torrent / видеофайл прямо в окно плеера")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint.setStyleSheet("color: #64748b; font-size: 11px; border: none; background: transparent;")
+        hint.setStyleSheet("color: #7a8290; font-size: 11px; border: none; background: transparent;")
         cl.addWidget(hint)
 
         layout.addWidget(card)
@@ -1641,11 +1751,11 @@ class MainWindow(QMainWindow):
 
         hist_hdr = QHBoxLayout()
         lbl_hist = QLabel("Продолжить просмотр")
-        lbl_hist.setStyleSheet("font-size: 14px; font-weight: 700; color: #e2e8f0;")
+        lbl_hist.setStyleSheet("font-size: 14px; font-weight: 600; color: #f2f4f8;")
         self.history_count_lbl = QLabel("")
         self.history_count_lbl.setStyleSheet(
-            "background: rgba(255,255,255,0.07); color: #94a3b8; border-radius: 8px;"
-            " padding: 2px 8px; font-size: 11px; font-weight: 600;"
+            "background: rgba(255,255,255,0.07); color: #b8bfc9; border-radius: 5px;"
+            " padding: 2px 7px; font-size: 11px; font-weight: 600;"
         )
         hist_hdr.addWidget(lbl_hist)
         hist_hdr.addWidget(self.history_count_lbl)
@@ -1684,6 +1794,7 @@ class MainWindow(QMainWindow):
         self.mpv.speedChanged.connect(self._on_speed_changed)
         self.mpv.volumeChanged.connect(self._on_volume_changed)
         self.mpv.errorOccurred.connect(self._on_mpv_error)
+        self.mpv.clientMessage.connect(self._on_mpv_client_message)
         self.externalSkipReady.connect(self._apply_external_skip_segments)
 
         # Кнопки HUD
@@ -1716,7 +1827,7 @@ class MainWindow(QMainWindow):
         if self._mpv_started:
             return
         hwnd = int(self.video_surface.winId())
-        self.mpv.start(hwnd)
+        self.mpv.start(hwnd, native_osc=self._native_osc)
         self._mpv_started = True
 
     def showEvent(self, event) -> None:
@@ -1748,7 +1859,8 @@ class MainWindow(QMainWindow):
                 self.hud.hide()
             elif self._mode == "player":
                 self._sync_hud_geometry()
-                self.hud.show()
+                if not self._native_osc:
+                    self.hud.show()
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self.video_surface and event.type() in (
@@ -1760,6 +1872,10 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _sync_hud_geometry(self) -> None:
+        if self._native_osc:
+            if self.hud.isVisible():
+                self.hud.hide()
+            return
         if self._mode != "player" or self.isMinimized():
             return
         sz = self.video_surface.size()
@@ -1914,8 +2030,13 @@ class MainWindow(QMainWindow):
             magnet_or_source=str(resolved),
             source_kind="local",
         )
+        self._osc_title = resolved.name
+        self._osc_ranges = [[0.0, 1.0]]
+        self._osc_speed_text = ""
+        self._osc_peers_text = ""
+        self._osc_prog_text = ""
+        self._set_buffer_text("")
         self.hud.lbl_title.setText(resolved.name)
-        self.hud.buffer_badge.hide()
         self.hud.stat_speed.hide()
         self.hud.stat_peers.hide()
         self.hud.stat_prog.hide()
@@ -1925,11 +2046,16 @@ class MainWindow(QMainWindow):
         self.hud.timeline.set_downloaded_ranges([[0.0, 1.0]])
         self._pending_resume_sec = resume_sec if resume_sec > 0 else None
         self._resume_fallback_tried = False
+        self._file_loaded_for_key = ""
+        self._audio_wish_applied_key = ""
+        self._sub_wish_applied_key = ""
+        self._current_media_url = str(resolved)
         self.mpv.load_url(str(resolved), start_sec=resume_sec)
         if resume_sec > 0:
             self._show_resume_banner(resume_sec)
         else:
             self._hide_resume_banner()
+        self._push_osc_state(force=True)
 
     def _reset_playback_state(self) -> None:
         self._info_hash = None
@@ -1941,7 +2067,9 @@ class MainWindow(QMainWindow):
         self._chapters = []
         self._audio_tracks = []
         self._sub_tracks = []
-        self._wish_applied_for_key = ""
+        self._file_loaded_for_key = ""
+        self._audio_wish_applied_key = ""
+        self._sub_wish_applied_key = ""
         self._skip_dismissed_idx = -1
         self._pending_resume_sec = None
         self._resume_fallback_tried = False
@@ -1967,6 +2095,13 @@ class MainWindow(QMainWindow):
     def _enter_player_mode(self) -> None:
         self._mode = "player"
         self.stack.setCurrentWidget(self.video_surface)
+        self.video_surface.setFocus()
+        self.video_surface.unsetCursor()
+        if self._native_osc:
+            self.hud.hide()
+            self._push_osc_state(force=True)
+            self.mpv.send_osc_command("show")
+            return
         self.hud.stat_speed.show()
         self.hud.stat_peers.show()
         self.hud.stat_prog.show()
@@ -1977,6 +2112,10 @@ class MainWindow(QMainWindow):
 
     def go_home(self) -> None:
         self._save_progress()
+        try:
+            self.backend.torrent.request_resume_save(flush=True)
+        except Exception:
+            pass
         self._cancel_next_ep()
         self.mpv.set_pause(True)
         self._mode = "start"
@@ -1984,14 +2123,162 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(0)
         self._refresh_history()
 
+    def _set_buffer_text(self, text: str) -> None:
+        self._osc_buffer_text = text or ""
+        if text:
+            self.hud.buffer_badge.setText(text)
+            self.hud.buffer_badge.show()
+        else:
+            self.hud.buffer_badge.hide()
+        self._push_osc_state()
+
     def _show_resume_banner(self, target_sec: float) -> None:
-        self.hud.lbl_resume.setText(f"Продолжаем с {format_time(target_sec)}")
+        txt = f"Продолжаем с {format_time(target_sec)}"
+        self._osc_resume_text = txt
+        self.hud.lbl_resume.setText(txt)
         self.hud.resume_frame.show()
         self._resume_timer.start()
+        self._push_osc_state()
 
     def _hide_resume_banner(self) -> None:
         self._resume_timer.stop()
+        self._osc_resume_text = ""
         self.hud.resume_frame.hide()
+        self._push_osc_state()
+
+    def _push_osc_state(self, force: bool = False) -> None:
+        """Отправляет актуальное состояние плеера и карту торрента в desktop/mpv_osc.lua."""
+        if not self._native_osc or not self._mpv_started:
+            return
+        episodes_out: list[dict[str, Any]] = []
+        for ep in self._episodes:
+            pct = int(round((ep.get("progress") or 0) * 100))
+            is_active = bool(ep.get("is_active"))
+            if is_active:
+                st_txt = f"Загружено {pct}%"
+            elif ep.get("is_prefetching"):
+                st_txt = f"Предзагрузка {pct}%"
+            elif pct >= 100:
+                st_txt = "Готово"
+            else:
+                st_txt = "В очереди"
+            episodes_out.append(
+                {
+                    "index": int(ep["index"]),
+                    "name": str(ep["name"]),
+                    "size_text": format_bytes(ep["size"]),
+                    "status_text": st_txt,
+                    "progress_pct": pct,
+                    "is_active": is_active,
+                }
+            )
+        payload = {
+            "title": self._osc_title,
+            "source_kind": self._source_kind or "local",
+            "speed_text": self._osc_speed_text,
+            "peers_text": self._osc_peers_text,
+            "prog_text": self._osc_prog_text,
+            "hw_text": self._osc_hw_text,
+            "downloaded_ranges": self._osc_ranges,
+            "episodes": episodes_out,
+            "active_ep_index": -1 if self._active_episode_index is None else int(self._active_episode_index),
+            "resume_text": self._osc_resume_text,
+            "skip_label": self._osc_skip_label,
+            "skip_to": self._osc_skip_to,
+            "next_ep_text": self._osc_next_ep_text,
+            "buffer_text": self._osc_buffer_text,
+        }
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if not force and serialized == self._last_osc_json:
+            return
+        self._last_osc_json = serialized
+        self.mpv.send_osc_state(payload)
+
+    def _on_mpv_client_message(self, args: list[Any]) -> None:
+        if not args or args[0] != "tvp-action" or len(args) < 2:
+            return
+        action = str(args[1])
+        if action == "go-home":
+            self.go_home()
+        elif action == "toggle-fullscreen":
+            self.toggle_fullscreen()
+        elif action == "exit-fullscreen":
+            if self.isFullScreen():
+                self.showNormal()
+        elif action == "open-settings":
+            self.open_settings()
+        elif action == "seek" and len(args) >= 3:
+            try:
+                self.seek_absolute(float(args[2]), record_undo=True)
+            except ValueError:
+                pass
+        elif action == "seek-rel" and len(args) >= 3:
+            try:
+                self.seek_relative(float(args[2]))
+            except ValueError:
+                pass
+        elif action == "undo-seek":
+            self.undo_seek()
+        elif action == "next-ep":
+            self._switch_episode_delta(1)
+        elif action == "prev-ep":
+            self._switch_episode_delta(-1)
+        elif action == "select-ep" and len(args) >= 3:
+            try:
+                self._select_episode(int(args[2]))
+            except ValueError:
+                pass
+        elif action == "restart":
+            self._on_restart_clicked()
+        elif action == "dismiss-resume":
+            self._hide_resume_banner()
+        elif action == "skip":
+            self._on_skip_clicked()
+        elif action == "next-now":
+            self._play_next_now()
+        elif action == "next-cancel":
+            self._cancel_next_ep()
+        elif action == "audio-changed":
+            target_tr = None
+            if len(args) >= 3:
+                try:
+                    tid = int(args[2])
+                    target_tr = next((tr for tr in self._audio_tracks if int(tr.get("id", -1)) == tid), None)
+                except ValueError:
+                    target_tr = None
+            if target_tr is None:
+                target_tr = next((tr for tr in self._audio_tracks if tr.get("selected")), None)
+            if target_tr is not None:
+                self._audio_wish = describe_track(target_tr, self._audio_tracks)
+                self._save_progress()
+        elif action == "sub-changed":
+            if len(args) >= 3 and str(args[2]) == "no":
+                self._sub_wish = "no"
+                self._save_progress()
+            else:
+                target_tr = None
+                if len(args) >= 3:
+                    try:
+                        tid = int(args[2])
+                        target_tr = next((tr for tr in self._sub_tracks if int(tr.get("id", -1)) == tid), None)
+                    except ValueError:
+                        target_tr = None
+                if target_tr is None:
+                    target_tr = next((tr for tr in self._sub_tracks if tr.get("selected")), None)
+                self._sub_wish = describe_track(target_tr, self._sub_tracks) if target_tr else "no"
+                self._save_progress()
+        elif action == "toggle-subs":
+            if any(t.get("selected") for t in self._sub_tracks):
+                self._choose_subs_off()
+                self._show_osd("Субтитры выключены")
+            elif self._sub_tracks:
+                self._choose_sub(self._sub_tracks[0])
+                self._show_osd(f"Субтитры: {self._sub_tracks[0]['label']}")
+        elif action == "osc-visible" and len(args) >= 3:
+            if str(args[2]) == "0" and self._mode == "player":
+                self.video_surface.setCursor(Qt.CursorShape.BlankCursor)
+            else:
+                self.video_surface.unsetCursor()
 
     def _refresh_history(self) -> None:
         self.history_list.clear()
@@ -2095,15 +2382,17 @@ class MainWindow(QMainWindow):
         if st.get("state") == "idle":
             return
 
-        self.hud.stat_speed.setText(f"↓ {format_bytes(st.get('download_rate', 0))}/с")
-        self.hud.stat_peers.setText(f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}")
-        self.hud.stat_prog.setText(f"{int(round((st.get('file_progress') or 0) * 100))}%")
+        self._osc_speed_text = f"↓ {format_bytes(st.get('download_rate', 0))}/с"
+        self._osc_peers_text = f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
+        self._osc_prog_text = f"{int(round((st.get('file_progress') or 0) * 100))}%"
+        self.hud.stat_speed.setText(self._osc_speed_text)
+        self.hud.stat_peers.setText(self._osc_peers_text)
+        self.hud.stat_prog.setText(self._osc_prog_text)
 
         if not st.get("has_metadata"):
-            self.hud.buffer_badge.setText(
+            self._set_buffer_text(
                 f"Поиск пиров и метаданных...  (Пиры: {st.get('num_peers', 0)}, Сиды: {st.get('num_seeds', 0)})"
             )
-            self.hud.buffer_badge.show()
             return
 
         self._episodes = st.get("episodes") or []
@@ -2114,12 +2403,14 @@ class MainWindow(QMainWindow):
         ranges = st.get("downloaded_ranges") or []
         if st.get("active_file_index") is not None and self.mpv.duration > 0:
             ranges = self.backend.torrent.ranges_to_time(int(st["active_file_index"]), ranges, self.mpv.duration)
+        self._osc_ranges = ranges
         self.hud.timeline.set_downloaded_ranges(ranges)
         self._update_episodes_drawer()
 
         ih = st.get("info_hash")
         f_idx = st.get("active_file_index")
         if not ih or f_idx is None:
+            self._push_osc_state()
             return
 
         ep_name = ""
@@ -2127,7 +2418,8 @@ class MainWindow(QMainWindow):
             if ep["file_index"] == f_idx:
                 ep_name = ep["name"]
                 break
-        self.hud.lbl_title.setText(f"{st.get('name', '')}  •  {ep_name}" if ep_name else st.get("name", ""))
+        self._osc_title = f"{st.get('name', '')}  •  {ep_name}" if ep_name else st.get("name", "")
+        self.hud.lbl_title.setText(self._osc_title)
 
         load_key = f"{ih}:{f_idx}"
         if load_key != self._last_loaded_key:
@@ -2136,7 +2428,9 @@ class MainWindow(QMainWindow):
             self._active_file_index = f_idx
             self._last_loaded_key = load_key
             self._source_key = load_key
-            self._wish_applied_for_key = ""
+            self._file_loaded_for_key = ""
+            self._audio_wish_applied_key = ""
+            self._sub_wish_applied_key = ""
             self._skip_dismissed_idx = -1
 
             # Загружаем сохранённые предпочтения озвучки/субтитров и позицию этой серии
@@ -2169,14 +2463,17 @@ class MainWindow(QMainWindow):
 
             url = self.backend.raw_stream_url(ih, int(f_idx), ep_name)
             if resume_sec > 0:
-                self.hud.buffer_badge.setText(
+                self._set_buffer_text(
                     f"Возобновление с {format_time(resume_sec)}...  ↓ {format_bytes(st.get('download_rate', 0))}/с"
                 )
             else:
-                self.hud.buffer_badge.setText(
+                self._set_buffer_text(
                     f"Буферизация начала серии...  ↓ {format_bytes(st.get('download_rate', 0))}/с"
                 )
-            self.hud.buffer_badge.show()
+            self._file_loaded_for_key = ""
+            self._audio_wish_applied_key = ""
+            self._sub_wish_applied_key = ""
+            self._current_media_url = url
             self.mpv.load_url(url, start_sec=resume_sec)
 
             if resume_sec > 0:
@@ -2186,6 +2483,8 @@ class MainWindow(QMainWindow):
 
             # Подгружаем внешние субтитры из торрента для этой серии
             self._schedule_torrent_subtitles(ih, int(f_idx))
+        else:
+            self._push_osc_state()
 
     def _schedule_torrent_subtitles(self, info_hash: str, file_index: int) -> None:
         ep = self.backend.torrent.get_active_episode()
@@ -2271,8 +2570,10 @@ class MainWindow(QMainWindow):
     # --- События mpv ---
 
     def _on_file_loaded(self) -> None:
-        self.hud.buffer_badge.hide()
+        self._file_loaded_for_key = self._source_key
+        self._set_buffer_text("")
         self.bump_hud_visibility()
+        self._apply_track_wishes()
         if self._source_kind == "torrent" and self._active_file_index is not None:
             fi = int(self._active_file_index)
 
@@ -2342,6 +2643,9 @@ class MainWindow(QMainWindow):
     def _show_osd(self, text: str) -> None:
         if self._mode != "player":
             return
+        if self._native_osc:
+            self.mpv.show_osd_text(text)
+            return
         self.hud.osd_badge.setText(text)
         self.hud.osd_badge.show()
         self._osd_timer.start()
@@ -2357,19 +2661,21 @@ class MainWindow(QMainWindow):
 
     def _on_buffering(self, buffering: bool) -> None:
         if buffering:
-            self.hud.buffer_badge.setText("Буферизация видео...")
-            self.hud.buffer_badge.show()
+            self._set_buffer_text("Буферизация видео...")
         else:
-            self.hud.buffer_badge.hide()
+            self._set_buffer_text("")
 
     def _on_hwdec_changed(self, hwdec: str) -> None:
         if hwdec and hwdec != "no":
-            self.hud.stat_hw.setText(f"HW: {hwdec}")
+            self._osc_hw_text = f"HW: {hwdec}"
+            self.hud.stat_hw.setText(self._osc_hw_text)
             if not self.hud._is_compact:
                 self.hud.stat_hw.show()
         else:
+            self._osc_hw_text = ""
             self.hud.stat_hw.setText("")
             self.hud.stat_hw.hide()
+        self._push_osc_state()
 
     def _on_speed_changed(self, speed: float) -> None:
         self.hud.btn_speed.setText(f"{speed:g}×")
@@ -2388,24 +2694,32 @@ class MainWindow(QMainWindow):
             v_icon = "volume_high"
         self.hud.btn_mute.setIcon(svg_icon(v_icon, size=18, color="#e2e8f0", active_color="#ffffff"))
 
+    def _apply_track_wishes(self) -> None:
+        """Восстанавливает выбранные аудио/субтитры только после загрузки новой серии."""
+        if not self._source_key or self._file_loaded_for_key != self._source_key:
+            return
+        if self._audio_wish_applied_key != self._source_key and self._audio_tracks:
+            self._audio_wish_applied_key = self._source_key
+            if self._audio_wish:
+                best_a = match_track(self._audio_tracks, self._audio_wish)
+                if best_a and not best_a.get("selected"):
+                    self.mpv.set_audio(best_a["id"])
+        if self._sub_wish_applied_key != self._source_key:
+            if self._sub_wish == "no":
+                self._sub_wish_applied_key = self._source_key
+                self.mpv.set_subtitle("no")
+            elif isinstance(self._sub_wish, dict) and self._sub_tracks:
+                best_s = match_track(self._sub_tracks, self._sub_wish)
+                if best_s:
+                    self._sub_wish_applied_key = self._source_key
+                    if not best_s.get("selected"):
+                        self.mpv.set_subtitle(best_s["id"])
+
     def _on_tracks_changed(self, audio: list[dict[str, Any]], subs: list[dict[str, Any]]) -> None:
         self._audio_tracks = audio
         self._sub_tracks = subs
         self.hud.set_button_active(self.hud.btn_subs, any(t.get("selected") for t in subs))
-
-        # Умное восстановление озвучки и субтитров между сериями (по языку/названию/кодеку)
-        if self._source_key and self._wish_applied_for_key != self._source_key and (audio or subs):
-            self._wish_applied_for_key = self._source_key
-            if self._audio_wish and audio:
-                best_a = match_track(audio, self._audio_wish)
-                if best_a and not best_a.get("selected"):
-                    self.mpv.set_audio(best_a["id"])
-            if self._sub_wish == "no":
-                self.mpv.set_subtitle("no")
-            elif isinstance(self._sub_wish, dict) and subs:
-                best_s = match_track(subs, self._sub_wish)
-                if best_s and not best_s.get("selected"):
-                    self.mpv.set_subtitle(best_s["id"])
+        self._apply_track_wishes()
 
     def _on_chapters_changed(self, chapters: list[dict[str, Any]]) -> None:
         self._chapters = chapters
@@ -2425,8 +2739,7 @@ class MainWindow(QMainWindow):
                 self._start_next_ep_countdown()
 
     def _on_mpv_error(self, msg: str) -> None:
-        self.hud.buffer_badge.setText(f"Ошибка: {msg}")
-        self.hud.buffer_badge.show()
+        self._set_buffer_text(f"Ошибка: {msg}")
 
     # --- Главы, пропуск заставки, UndoSeek, Hold 2x ---
 
@@ -2454,21 +2767,29 @@ class MainWindow(QMainWindow):
             and ch.get("skip_type")
             and idx != self._skip_dismissed_idx
             and ch["start"] <= pos < max(ch["start"], ch["end"] - 0.5)
-            and not self.hud.next_ep_frame.isVisible()
+            and not self._osc_next_ep_text
         ):
             raw_label = (ch.get("skip_label") or "Пропустить").replace("→", "").strip()
+            self._osc_skip_label = raw_label
+            self._osc_skip_to = float(ch["end"])
             self.hud.btn_skip.setText(raw_label)
             self.hud.btn_skip.setProperty("skip_to", ch["end"])
             self.hud.btn_skip.setProperty("skip_idx", idx)
             self.hud.btn_skip.show()
         else:
+            self._osc_skip_label = ""
+            self._osc_skip_to = 0.0
             self.hud.btn_skip.hide()
+        self._push_osc_state()
 
     def _on_skip_clicked(self) -> None:
-        skip_to = float(self.hud.btn_skip.property("skip_to") or 0.0)
+        skip_to = float(self.hud.btn_skip.property("skip_to") or self._osc_skip_to or 0.0)
         idx = int(self.hud.btn_skip.property("skip_idx") or -1)
         self._skip_dismissed_idx = idx
+        self._osc_skip_label = ""
+        self._osc_skip_to = 0.0
         self.hud.btn_skip.hide()
+        self._push_osc_state()
         if skip_to > 0:
             self.seek_absolute(skip_to, record_undo=True)
 
@@ -2476,8 +2797,16 @@ class MainWindow(QMainWindow):
         self._hide_resume_banner()
         self._pending_resume_sec = None
         self._episode_completed = False
-        self.seek_absolute(0.0, record_undo=True)
         self._save_progress(override_position=0.0, force_completed=False)
+        if self._file_loaded_for_key != self._source_key and self._current_media_url:
+            if self._source_kind == "torrent":
+                self._prioritize_time(0.0)
+            self._file_loaded_for_key = ""
+            self._audio_wish_applied_key = ""
+            self._sub_wish_applied_key = ""
+            self.mpv.load_url(self._current_media_url, start_sec=0.0)
+            return
+        self.seek_absolute(0.0, record_undo=True)
 
     def seek_absolute(self, target_sec: float, record_undo: bool = True) -> None:
         self._pending_resume_sec = None
@@ -2708,16 +3037,20 @@ class MainWindow(QMainWindow):
 
     def _start_next_ep_countdown(self) -> None:
         self._next_ep_countdown = 5
-        self.hud.lbl_next_ep.setText(f"Следующая серия через {self._next_ep_countdown} с")
+        self._osc_next_ep_text = f"Следующая серия через {self._next_ep_countdown} с"
+        self.hud.lbl_next_ep.setText(self._osc_next_ep_text)
         self.hud.next_ep_frame.show()
         self._next_ep_timer.start()
+        self._push_osc_state()
 
     def _tick_next_episode(self) -> None:
         self._next_ep_countdown -= 1
         if self._next_ep_countdown <= 0:
             self._play_next_now()
         else:
-            self.hud.lbl_next_ep.setText(f"Следующая серия через {self._next_ep_countdown} с")
+            self._osc_next_ep_text = f"Следующая серия через {self._next_ep_countdown} с"
+            self.hud.lbl_next_ep.setText(self._osc_next_ep_text)
+            self._push_osc_state()
 
     def _play_next_now(self) -> None:
         self._cancel_next_ep()
@@ -2725,7 +3058,9 @@ class MainWindow(QMainWindow):
 
     def _cancel_next_ep(self) -> None:
         self._next_ep_timer.stop()
+        self._osc_next_ep_text = ""
         self.hud.next_ep_frame.hide()
+        self._push_osc_state()
 
     # --- HUD, полный экран, настройки, сохранение ---
 
@@ -2819,7 +3154,7 @@ class MainWindow(QMainWindow):
             self.open_target(path)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if isinstance(self.focusWidget(), QLineEdit):
+        if self._mode != "player":
             super().keyPressEvent(event)
             return
         key = event.key()
@@ -2828,10 +3163,16 @@ class MainWindow(QMainWindow):
             was_paused = self.mpv.paused
             self.mpv.toggle_pause()
             self._show_osd("Воспроизведение" if was_paused else "Пауза")
+            if self._native_osc:
+                self.mpv.send_osc_command("show")
         elif key == Qt.Key.Key_Left:
             self.seek_relative(-15 if mods & Qt.KeyboardModifier.ShiftModifier else -5)
+            if self._native_osc:
+                self.mpv.send_osc_command("show")
         elif key == Qt.Key.Key_Right:
             self.seek_relative(15 if mods & Qt.KeyboardModifier.ShiftModifier else 5)
+            if self._native_osc:
+                self.mpv.send_osc_command("show")
         elif key == Qt.Key.Key_Up:
             self.nudge_volume(5)
         elif key == Qt.Key.Key_Down:
@@ -2841,12 +3182,19 @@ class MainWindow(QMainWindow):
         elif key == Qt.Key.Key_F:
             self.toggle_fullscreen()
         elif key == Qt.Key.Key_Escape:
-            if self.hud.popover_frame.isVisible():
+            if self._native_osc:
+                self.mpv.send_osc_command("close-drawer")
+            elif self.hud.popover_frame.isVisible():
                 self._close_popover()
             elif self.hud.drawer_wrap.isVisible():
                 self.hud._close_drawer()
             elif self.isFullScreen():
                 self.showNormal()
+        elif key == Qt.Key.Key_E:
+            if self._native_osc:
+                self.mpv.send_osc_command("toggle-drawer")
+        elif key == Qt.Key.Key_H:
+            self.go_home()
         elif key == Qt.Key.Key_N:
             self._switch_episode_delta(1)
         elif key == Qt.Key.Key_P:

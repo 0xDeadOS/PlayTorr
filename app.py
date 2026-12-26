@@ -115,7 +115,7 @@ def create_app(
     download_dir: Path | None = None,
 ) -> web.Application:
     store = StateStore(PROJECT_ROOT, data_dir=data_dir, download_dir=download_dir)
-    tm = TorrentManager(store.get_download_dir())
+    tm = TorrentManager(store.get_download_dir(), resume_dir=store.data_dir / "resume")
     tm.set_seeding_enabled(bool(store.get_settings().get("seeding_enabled", False)))
 
     app = web.Application(client_max_size=64 * 1024 * 1024)
@@ -129,6 +129,7 @@ def create_app(
         await tm.stop()
         if store.get_settings().get("cleanup_on_exit"):
             _clear_dir_contents(store.get_download_dir())
+            tm.clear_resume_data()
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
@@ -282,6 +283,7 @@ class EmbeddedBackendServer:
         async def _do_clear() -> int:
             await tm.stop()
             freed = _clear_dir_contents(store.get_download_dir())
+            tm.clear_resume_data()
             await tm.start()
             return freed
 

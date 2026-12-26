@@ -74,6 +74,7 @@ def run_pyinstaller() -> Path:
         "--icon", str(ICON_PATH),
         "--add-data", f"{VENDOR_MPV_DIR};vendor/mpv",
         "--add-data", f"{PROJECT_ROOT / 'assets'};assets",
+        "--add-data", f"{PROJECT_ROOT / 'desktop' / 'mpv_osc.lua'};desktop",
         "--collect-binaries", "libtorrent",
         "--hidden-import", "libtorrent",
         "--hidden-import", "PySide6.QtSvg",

@@ -55,6 +55,23 @@ def find_mpv_executable() -> Path:
     )
 
 
+def find_osc_script() -> Path:
+    """Находит встроенный Lua-скрипт нативного OSC (desktop/mpv_osc.lua)."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "desktop" / "mpv_osc.lua")
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "desktop" / "mpv_osc.lua")
+        candidates.append(exe_dir / "_internal" / "desktop" / "mpv_osc.lua")
+    candidates.append(PROJECT_ROOT / "desktop" / "mpv_osc.lua")
+    for path in candidates:
+        if path and path.is_file():
+            return path
+    raise FileNotFoundError("Не найден скрипт нативного OSC: desktop/mpv_osc.lua")
+
+
 def _format_channels(ch: int | None) -> str:
     if not ch:
         return ""
@@ -78,6 +95,7 @@ class MpvController(QObject):
     speedChanged = Signal(float)
     volumeChanged = Signal(float, bool)
     errorOccurred = Signal(str)
+    clientMessage = Signal(list)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -111,7 +129,7 @@ class MpvController(QObject):
     def is_running(self) -> bool:
         return self._running and self._proc is not None and self._proc.poll() is None
 
-    def start(self, hwnd: int) -> None:
+    def start(self, hwnd: int, native_osc: bool = True) -> None:
         if self.is_running():
             return
 
@@ -127,11 +145,11 @@ class MpvController(QObject):
             f"--wid={wid}",
             "--osc=no",
             "--osd-bar=no",
-            "--osd-level=0",
+            "--osd-level=1" if native_osc else "--osd-level=0",
+            "--osd-font=Segoe UI",
+            "--osd-font-size=28",
             "--input-default-bindings=no",
-            "--input-vo-keyboard=no",
             "--input-media-keys=no",
-            "--input-cursor-passthrough=yes",
             "--keep-open=always",
             "--hwdec=auto-safe",
             "--vo=gpu",
@@ -145,6 +163,12 @@ class MpvController(QObject):
             "--volume=100",
             f"--input-ipc-server={self._pipe_path}",
         ]
+        if native_osc:
+            osc_script = find_osc_script()
+            args.append(f"--script={osc_script}")
+        else:
+            args.append("--input-vo-keyboard=no")
+            args.append("--input-cursor-passthrough=yes")
 
         creationflags = 0
         if os.name == "nt":
@@ -357,6 +381,8 @@ class MpvController(QObject):
             if reason == "error":
                 err = msg.get("file_error") or "Ошибка воспроизведения файла"
                 self.errorOccurred.emit(str(err))
+        elif event == "client-message":
+            self.clientMessage.emit(list(msg.get("args") or []))
 
     def _handle_property(self, name: str | None, data: Any) -> None:
         if name == "time-pos" and data is not None:
@@ -561,3 +587,27 @@ class MpvController(QObject):
 
     def set_sub_pos(self, pos: int) -> None:
         self._send_async(["set_property", "sub-pos", int(pos)])
+
+    def send_osc_state(self, payload: dict[str, Any]) -> None:
+        """Передаёт актуальное состояние плеера/торрента в desktop/mpv_osc.lua."""
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        self._send_async(["script-message", "tvp-state", raw])
+
+    def show_osd_text(self, text: str, duration_ms: int = 1200) -> None:
+        """Показывает нативное OSD-сообщение внутри mpv."""
+        self._send_async(["show-text", str(text), int(duration_ms)])
+
+    def ping_osc(self, tag: str = "ok") -> None:
+        """Отправляет тестовый ping в Lua-скрипт нативного OSC."""
+        self._send_async(["script-message", "tvp-ping", str(tag)])
+
+    def send_osc_mouse(self, kind: str, nx: float = 0.0, ny: float = 0.0, arg: str = "") -> None:
+        """Пробрасывает события мыши из родительского Qt-окна в desktop/mpv_osc.lua."""
+        cmd: list[Any] = ["script-message", "tvp-mouse", str(kind), f"{float(nx):.6f}", f"{float(ny):.6f}"]
+        if arg:
+            cmd.append(str(arg))
+        self._send_async(cmd)
+
+    def send_osc_command(self, action: str) -> None:
+        """Отправляет управляющую команду UI в desktop/mpv_osc.lua."""
+        self._send_async(["script-message", "tvp-cmd", str(action)])

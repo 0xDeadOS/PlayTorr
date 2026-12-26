@@ -9,7 +9,7 @@ a = Analysis(
     ['C:/Users/xDeadOS/dev/AI/TorrentVideoP/desktop_app.py'],
     pathex=[],
     binaries=binaries,
-    datas=[('C:/Users/xDeadOS/dev/AI/TorrentVideoP/vendor/mpv', 'vendor/mpv'), ('C:/Users/xDeadOS/dev/AI/TorrentVideoP/assets', 'assets')],
+    datas=[('C:/Users/xDeadOS/dev/AI/TorrentVideoP/vendor/mpv', 'vendor/mpv'), ('C:/Users/xDeadOS/dev/AI/TorrentVideoP/assets', 'assets'), ('C:/Users/xDeadOS/dev/AI/TorrentVideoP/desktop/mpv_osc.lua', 'desktop')],
     hiddenimports=['libtorrent', 'PySide6.QtSvg'],
     hookspath=[],
     hooksconfig={},

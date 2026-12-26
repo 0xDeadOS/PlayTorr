@@ -105,8 +105,15 @@ def test_ui_geometry_and_icons() -> None:
     try:
         win = MainWindow(backend)
         win._mpv_started = True  # не запускаем mpv.exe в headless проверке вёрстки
+        assert win._native_osc is True, "В ветке ui/native-mpv-osc должен быть включён нативный OSC"
         win.resize(820, 500)
         win.show()
+        win._enter_player_mode()
+        app.processEvents()
+        assert not win.hud.isVisible(), "В режиме нативного OSC прозрачный OverlayHUD должен быть скрыт"
+
+        # Дополнительно проверяем геометрию запасного OverlayHUD
+        win._native_osc = False
         win._enter_player_mode()
         long_title = (
             "Harry.Potter.and.the.Philosophers.Stone.S01.AMZN.SDR.WEB-DL.2160p.by.AKTEP  •  "
@@ -144,6 +151,41 @@ def test_ui_geometry_and_icons() -> None:
             txt = btn.text()
             bad = [ch for ch in txt if ch in emoji_chars]
             assert not bad, f"Найдены эмодзи {bad} в кнопке '{txt}'"
+
+        # Проверяем сохранение выбранной дорожки по ID (без race condition с track-list)
+        # и восстановление после fileLoaded новой серии
+        chosen_audio_ids: list[int] = []
+        orig_set_audio = win.mpv.set_audio
+        win.mpv.set_audio = lambda aid: chosen_audio_ids.append(int(aid))
+        try:
+            win._source_key = "ih:0"
+            win._file_loaded_for_key = "ih:0"
+            win._audio_tracks = [
+                {"id": 1, "lang": "eng", "title": "Original", "codec": "aac", "selected": True, "label": "1. ENG"},
+                {"id": 2, "lang": "rus", "title": "LostFilm", "codec": "ac3", "selected": False, "label": "2. RUS"},
+            ]
+            # mpv ещё не прислал обновлённый selected, но OSC уже прислал id=2
+            win._on_mpv_client_message(["tvp-action", "audio-changed", "2"])
+            assert win._audio_wish and win._audio_wish.get("lang") == "rus", (
+                f"Ожидалась русская дорожка по id=2, получено: {win._audio_wish}"
+            )
+            # Переключение на серию 1: track-list от старой серии не должен «съесть» восстановление
+            win._source_key = "ih:1"
+            win._file_loaded_for_key = ""
+            win._audio_wish_applied_key = ""
+            win._sub_wish_applied_key = ""
+            win._on_tracks_changed(
+                [
+                    {"id": 1, "lang": "eng", "title": "Original", "codec": "aac", "selected": True, "label": "1. ENG"},
+                    {"id": 2, "lang": "rus", "title": "LostFilm", "codec": "ac3", "selected": False, "label": "2. RUS"},
+                ],
+                [],
+            )
+            assert chosen_audio_ids == [], "Нельзя применять дорожку до fileLoaded новой серии"
+            win._on_file_loaded()
+            assert chosen_audio_ids == [2], f"После fileLoaded должна выбраться дорожка id=2, а не {chosen_audio_ids}"
+        finally:
+            win.mpv.set_audio = orig_set_audio
 
         win.hud.hide()
         win.close()
@@ -207,7 +249,40 @@ def test_head_and_prefetch() -> None:
                 break
             time.sleep(0.15)
         assert prefetched, f"Предзагрузка 2-й серии не запустилась: {backend.torrent.get_status()['episodes']}"
-        print("      OK: HEAD=200 (matroska), Next-Episode Prefetch активен")
+
+        # Проверяем, что file_priority активного и уже начатых файлов >= 1 (без partfile-ошибки)
+        h_chk = backend.torrent._handle
+        assert h_chk is not None and h_chk.file_priority(0) > 0, (
+            f"У активного файла должен быть file_priority > 0, получено {h_chk.file_priority(0) if h_chk else None}"
+        )
+        backend.torrent.select_episode(1)
+        assert h_chk.file_priority(1) > 0 and h_chk.file_priority(0) > 0, (
+            f"При переключении серий обе серии с данными должны иметь file_priority > 0: "
+            f"{h_chk.file_priority(0)}, {h_chk.file_priority(1)}"
+        )
+        backend.torrent.select_episode(0)
+        assert backend.torrent.get_status()["error"] is None, f"Ошибка торрента: {backend.torrent.get_status()['error']}"
+
+        # Проверка сохранения и мгновенного восстановления fastresume без сидеров
+        backend.shutdown()
+        backend = None
+        resume_file = work_dir / "data" / "resume" / f"{ih}.fastresume"
+        assert resume_file.is_file() and resume_file.stat().st_size > 0, (
+            f"Файл fastresume не создан: {resume_file}"
+        )
+        backend2 = EmbeddedBackendServer(port=0, data_dir=work_dir / "data", download_dir=work_dir / "dl")
+        backend2.start()
+        try:
+            st2 = backend2.call_async(
+                backend2.torrent.add_torrent_bytes(raw_torrent, source_name="two.torrent", extra_peers=None)
+            )
+            assert st2["state"] != "checking_files", f"Повторное открытие запустило checking_files: {st2}"
+            assert st2["file_progress"] >= 1.0, (
+                f"fastresume не восстановил прогресс 1-й серии без сидеров: {st2['file_progress']}"
+            )
+        finally:
+            backend2.shutdown()
+        print("      OK: HEAD=200 (matroska), Next-Episode Prefetch и fastresume активны")
     finally:
         if backend is not None:
             backend.shutdown()
@@ -337,10 +412,14 @@ def test_auto_resume_and_history() -> None:
             win._save_progress()
             assert backend.store.get_resume_position(real_ih, 1) == 333.25
 
-            # Клик «Начать сначала» сбрасывает на 0.0
+            # Клик «Начать сначала» до fileLoaded перезагружает поток с start_sec=0.0
+            win._on_restart_clicked()
+            assert loaded_calls and abs(loaded_calls[-1][1] - 0.0) < 0.01, f"Ожидался reload с 0.0: {loaded_calls}"
+            assert backend.store.get_resume_position(real_ih, 1) == 0.0
+            # После fileLoaded кнопка «Начать сначала» делает seek(0.0)
+            win._file_loaded_for_key = win._source_key
             win._on_restart_clicked()
             assert seek_calls and seek_calls[-1] == 0.0
-            assert backend.store.get_resume_position(real_ih, 1) == 0.0
 
             # Проверяем копию .torrent и запись в списке «Недавние просмотры»
             saved_entry = backend.store.get_progress(real_ih)
@@ -378,10 +457,50 @@ def test_auto_resume_and_history() -> None:
                     ],
                     check=True,
                 )
-                from desktop.mpv_controller import MpvController
+                from desktop.mpv_controller import MpvController, find_osc_script
+                osc_path = find_osc_script()
+                assert osc_path.is_file(), f"Не найден {osc_path}"
                 real_mpv = MpvController()
+                pongs: list[list] = []
+                real_mpv.clientMessage.connect(lambda args: pongs.append(args))
                 try:
-                    real_mpv.start(int(win.video_surface.winId()))
+                    real_mpv.start(int(win.video_surface.winId()), native_osc=True)
+                    real_mpv.send_osc_state(
+                        {
+                            "title": "Test Video",
+                            "source_kind": "torrent",
+                            "speed_text": "↓ 5.0 МБ/с",
+                            "peers_text": "Пиры: 4",
+                            "prog_text": "30%",
+                            "downloaded_ranges": [[0.0, 0.3], [0.5, 0.6]],
+                            "episodes": [],
+                        }
+                    )
+                    real_mpv.ping_osc("verify")
+                    pong_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < pong_deadline and not any(
+                        a[:3] == ["tvp-action", "pong", "verify"] for a in pongs
+                    ):
+                        app.processEvents()
+                        time.sleep(0.05)
+                    assert any(a[:3] == ["tvp-action", "pong", "verify"] for a in pongs), (
+                        f"mpv_osc.lua не ответил на ping! pongs={pongs}"
+                    )
+                    # Проверка IPC-проброса мыши и команд в Lua-OSC
+                    real_mpv.send_osc_mouse("move", 0.5, 0.95)
+                    real_mpv.send_osc_mouse("down", 0.5, 0.95, "left")
+                    real_mpv.send_osc_mouse("up", 0.5, 0.95, "left")
+                    real_mpv.send_osc_command("toggle-drawer")
+                    real_mpv.ping_osc("verify_mouse")
+                    pong_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < pong_deadline and not any(
+                        a[:3] == ["tvp-action", "pong", "verify_mouse"] for a in pongs
+                    ):
+                        app.processEvents()
+                        time.sleep(0.05)
+                    assert any(a[:3] == ["tvp-action", "pong", "verify_mouse"] for a in pongs), (
+                        f"mpv_osc.lua не ответил на verify_mouse! pongs={pongs}"
+                    )
                     real_mpv.load_url(str(sample_mp4), start_sec=5.0)
                     deadline = time.monotonic() + 8.0
                     pos_resumed = 0.0
