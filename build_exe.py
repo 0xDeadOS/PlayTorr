@@ -65,23 +65,11 @@ def _stop_running_dist_processes() -> None:
 
 
 def run_pyinstaller() -> Path:
+    spec_path = PROJECT_ROOT / "TorrentVideoP.spec"
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--name", "TorrentVideoP",
-        "--onedir",
-        "--noconsole",
         "--noconfirm",
-        "--icon", str(ICON_PATH),
-        "--add-data", f"{VENDOR_MPV_DIR};vendor/mpv",
-        "--add-data", f"{PROJECT_ROOT / 'assets'};assets",
-        "--add-data", f"{PROJECT_ROOT / 'desktop' / 'mpv_osc.lua'};desktop",
-        "--collect-binaries", "libtorrent",
-        "--hidden-import", "libtorrent",
-        "--hidden-import", "PySide6.QtSvg",
-        "--hidden-import", "PySide6.QtNetwork",
-        "--exclude-module", "tkinter",
-        "--exclude-module", "unittest",
-        str(PROJECT_ROOT / "desktop_app.py"),
+        str(spec_path),
     ]
     print("Запуск PyInstaller:", " ".join(cmd))
     subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=True)

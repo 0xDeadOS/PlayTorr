@@ -1,15 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_dynamic_libs
+
+ROOT = Path(SPECPATH).resolve()
 
 binaries = []
 binaries += collect_dynamic_libs('libtorrent')
 
-
 a = Analysis(
-    ['C:/Users/xDeadOS/dev/AI/TorrentVideoP/desktop_app.py'],
-    pathex=[],
+    [str(ROOT / 'desktop_app.py')],
+    pathex=[str(ROOT)],
     binaries=binaries,
-    datas=[('C:/Users/xDeadOS/dev/AI/TorrentVideoP/vendor/mpv', 'vendor/mpv'), ('C:/Users/xDeadOS/dev/AI/TorrentVideoP/assets', 'assets'), ('C:/Users/xDeadOS/dev/AI/TorrentVideoP/desktop/mpv_osc.lua', 'desktop')],
+    datas=[
+        (str(ROOT / 'vendor' / 'mpv'), 'vendor/mpv'),
+        (str(ROOT / 'assets'), 'assets'),
+        (str(ROOT / 'desktop' / 'mpv_osc.lua'), 'desktop'),
+    ],
     hiddenimports=['libtorrent', 'PySide6.QtSvg', 'PySide6.QtNetwork'],
     hookspath=[],
     hooksconfig={},
@@ -36,7 +42,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['C:/Users/xDeadOS/dev/AI/TorrentVideoP/assets/icon.ico'],
+    icon=[str(ROOT / 'assets' / 'icon.ico')],
 )
 coll = COLLECT(
     exe,

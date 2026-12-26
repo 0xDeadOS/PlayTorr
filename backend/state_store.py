@@ -13,6 +13,7 @@ from typing import Any
 RESUME_MIN_SECONDS = 5.0
 RESUME_END_MARGIN_SECONDS = 20.0
 RESUME_COMPLETED_RATIO = 0.96
+MAX_HISTORY_ENTRIES = 100
 
 
 def local_history_key(path: str | Path) -> str:
@@ -243,12 +244,32 @@ class StateStore:
             self._state["managed_downloads"] = []
             self._save()
 
+    def _cleanup_entry_meta_files_unlocked(self, key: str) -> None:
+        if key.startswith("local:"):
+            return
+        (self.torrents_dir / f"{key}.torrent").unlink(missing_ok=True)
+        (self.data_dir / "resume" / f"{key}.fastresume").unlink(missing_ok=True)
+
+    def _prune_history_unlocked(self) -> None:
+        hist = self._state["history"]
+        if len(hist) <= MAX_HISTORY_ENTRIES:
+            return
+        ordered = sorted(
+            hist.items(),
+            key=lambda kv: float((kv[1] or {}).get("updated_at", 0)),
+            reverse=True,
+        )
+        for old_key, _ in ordered[MAX_HISTORY_ENTRIES:]:
+            hist.pop(old_key, None)
+            self._cleanup_entry_meta_files_unlocked(old_key)
+
     def remove_history_entry(self, info_hash: str) -> dict[str, Any] | None:
         """Удаляет запись из истории просмотров и возвращает удалённый словарь."""
         with self._lock:
             key = _normalize_history_key(info_hash)
             removed = self._state["history"].pop(key, None)
             if removed is not None:
+                self._cleanup_entry_meta_files_unlocked(key)
                 self._save()
                 return dict(removed)
             return None
@@ -448,6 +469,7 @@ class StateStore:
             existing["updated_at"] = now
 
             self._state["history"][key] = existing
+            self._prune_history_unlocked()
             self._save()
             return dict(existing)
 

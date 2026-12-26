@@ -97,9 +97,10 @@ def test_smart_features() -> None:
 
 
 def test_ui_geometry_and_icons() -> None:
-    print("[2/7] Проверка векторных SVG-иконок и геометрии OverlayHUD (без выхода за окно)...")
+    print("[2/7] Проверка векторных SVG-иконок, геометрии окна, диалогов и оптимизаций...")
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QPushButton
+    from desktop.dialogs import EpisodePickerDialog, SettingsDialog
     from desktop.icons import ICONS, svg_pixmap
     from desktop.ui_main import MainWindow
 
@@ -123,52 +124,61 @@ def test_ui_geometry_and_icons() -> None:
     try:
         win = MainWindow(backend)
         win._mpv_started = True  # не запускаем mpv.exe в headless проверке вёрстки
-        assert win._native_osc is True, "В ветке ui/native-mpv-osc должен быть включён нативный OSC"
+        assert win._native_osc is True, "В проекте должен быть включён нативный OSC"
         win.resize(820, 500)
         win.show()
         win._enter_player_mode()
         app.processEvents()
-        assert not win.hud.isVisible(), "В режиме нативного OSC прозрачный OverlayHUD должен быть скрыт"
+        assert win.video_surface.width() > 0 and win.video_surface.height() > 0
+        assert win.video_surface.width() <= win.width() and win.video_surface.height() <= win.height()
 
-        # Дополнительно проверяем геометрию запасного OverlayHUD
-        win._native_osc = False
-        win._enter_player_mode()
-        long_title = (
-            "Harry.Potter.and.the.Philosophers.Stone.S01.AMZN.SDR.WEB-DL.2160p.by.AKTEP  •  "
-            "Harry.Potter.and.the.Philosophers.Stone.S01E01.The.Boy.Who.Lived.AMZN.SDR.WEB-DL.2160p.by.AKTEP.mkv"
+        # Проверяем отсутствие эмодзи на всех кнопках главного окна и диалогов
+        settings_dlg = SettingsDialog(backend, win)
+        picker_dlg = EpisodePickerDialog(
+            "Test",
+            [{"index": 0, "file_index": 0, "name": "E1.mkv", "rel_path": "E1.mkv", "size": 1024}],
+            backend.store,
+            parent=win,
         )
-        win.hud.lbl_title.setText(long_title)
-        win._episodes = [
-            {"index": 0, "file_index": 0, "name": long_title, "size": 7760000000, "progress": 0.12, "is_active": True},
-            {"index": 1, "file_index": 1, "name": "Harry.Potter.S01E02.The.Sorting.Hat.2160p.mkv", "size": 7900000000, "progress": 0.0, "is_active": False},
-        ]
-        win.hud.set_episode_count(2)
-        win._toggle_drawer()
-        win._sync_hud_geometry()
-        app.processEvents()
-
-        assert win.hud.width() == win.video_surface.width(), (
-            f"OverlayHUD шире окна! hud={win.hud.width()} video={win.video_surface.width()}"
-        )
-        assert win.hud.height() == win.video_surface.height(), (
-            f"OverlayHUD выше окна! hud={win.hud.height()} video={win.video_surface.height()}"
-        )
-        assert win.hud.episodes_list.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-
-        # Проверяем toggle-поповер (повторный клик по кнопке закрывает меню)
-        win._toggle_popover("speed")
-        app.processEvents()
-        assert win.hud.popover_frame.isVisible(), "Поповер скорости должен открываться"
-        win._toggle_popover("speed")
-        app.processEvents()
-        assert not win.hud.popover_frame.isVisible(), "Повторный клик должен закрывать поповер скорости"
-
-        # Проверяем отсутствие эмодзи на всех кнопках HUD и главного окна
         emoji_chars = set("⏮⏸⏭🔊🔉🔇⚙⛶⏩✕←▶")
-        for btn in win.hud.findChildren(QPushButton) + win.findChildren(QPushButton):
+        for btn in (
+            win.findChildren(QPushButton)
+            + settings_dlg.findChildren(QPushButton)
+            + picker_dlg.findChildren(QPushButton)
+        ):
             txt = btn.text()
             bad = [ch for ch in txt if ch in emoji_chars]
             assert not bad, f"Найдены эмодзи {bad} в кнопке '{txt}'"
+        settings_dlg.close()
+        picker_dlg.close()
+
+        # Проверяем отсутствие шторма _push_osc_state() на каждом тике позиции
+        osc_calls: list[dict] = []
+        orig_send_osc = win.mpv.send_osc_state
+        win.mpv.send_osc_state = lambda payload: osc_calls.append(dict(payload))
+        try:
+            win._chapters = []
+            win._osc_skip_label = ""
+            win._osc_skip_to = 0.0
+            win._osc_skip_idx = -1
+            for t_sec in range(1, 11):
+                win._on_position(float(t_sec))
+            assert len(osc_calls) == 0, f"Не должно быть шторма _push_osc_state без смены skip: {len(osc_calls)}"
+            win._chapters = [
+                {"index": 0, "start": 0.0, "end": 90.0, "title": "Opening", "skip_type": "intro", "skip_label": "Пропустить заставку"}
+            ]
+            win._on_position(5.0)
+            win._on_position(6.0)
+            assert len(osc_calls) == 1, f"Ожидался ровно 1 вызов send_osc_state при входе в заставку, получено {len(osc_calls)}"
+        finally:
+            win.mpv.send_osc_state = orig_send_osc
+
+        # Проверяем дебаунс сохранения громкости
+        for v in (61.0, 62.0, 63.0, 64.0, 65.0):
+            win._on_volume_changed(v, False)
+        assert win._vol_save_timer.isActive(), "Таймер дебаунса громкости должен быть активен"
+        win._flush_volume_settings()
+        assert abs(float(backend.store.get_settings().get("volume", 0.0)) - 65.0) < 0.01
 
         # Проверяем сохранение выбранной дорожки по ID (без race condition с track-list)
         # и восстановление после fileLoaded новой серии
@@ -334,10 +344,29 @@ def test_ui_geometry_and_icons() -> None:
 
         backend.call_sync(_check_upload_limit)
 
-        win.hud.hide()
+        # Проверки Этапа 2: обрезка истории (MAX_HISTORY_ENTRIES) и удаление .torrent/.fastresume
+        from backend.state_store import MAX_HISTORY_ENTRIES, StateStore as _StateStore2
+        st2 = _StateStore2(work_dir / "prune_root", data_dir=work_dir / "prune_data", download_dir=work_dir / "prune_dl")
+        for idx_h in range(MAX_HISTORY_ENTRIES + 5):
+            st2.update_progress(f"prune_{idx_h:04d}", f"Item {idx_h}", position_sec=10.0, duration_sec=100.0)
+        assert len(st2._state["history"]) == MAX_HISTORY_ENTRIES, (
+            f"Ожидалось {MAX_HISTORY_ENTRIES} записей, получено {len(st2._state['history'])}"
+        )
+        t_copy = st2.save_torrent_copy("deadbeef00", b"123")
+        st2.update_progress("deadbeef00", "TempTorrent", position_sec=10.0, duration_sec=100.0, source_kind="torrent_file")
+        assert t_copy.is_file()
+        st2.remove_history_entry("deadbeef00")
+        assert not t_copy.exists(), "При удалении из истории должен удаляться кэшированный .torrent"
+
+        # Проверка переносимости TorrentVideoP.spec
+        spec_text = (PROJECT_ROOT / "TorrentVideoP.spec").read_text(encoding="utf-8")
+        assert "SPECPATH" in spec_text and "C:/" not in spec_text and "Users" not in spec_text, (
+            "TorrentVideoP.spec должен использовать относительные пути через SPECPATH"
+        )
+
         win.close()
         app.processEvents()
-        print(f"      OK: {len(ICONS)} SVG-иконок, HUD ровно {win.video_surface.width()}x{win.video_surface.height()}, эмодзи нет")
+        print(f"      OK: {len(ICONS)} SVG-иконок, video={win.video_surface.width()}x{win.video_surface.height()}, оптимизации и spec OK")
     finally:
         backend.shutdown()
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -514,7 +543,6 @@ def test_mp4_index_and_local_playlist() -> None:
             win.open_local_video(ep1)
             names = [e["name"] for e in win._episodes]
             assert names == ["Show E01.mkv", "Show E02.mkv", "Show E10.mkv"], f"Неверная натуральная сортировка: {names}"
-            win.hud.hide()
             win.close()
             app.processEvents()
         finally:
@@ -636,9 +664,7 @@ def test_auto_resume_and_history() -> None:
             assert win._active_file_index == 1, f"Должна открыться сохранённая серия 1, а не {win._active_file_index}"
             assert loaded_calls and abs(loaded_calls[-1][1] - 333.25) < 0.01, f"Неверный start_sec: {loaded_calls}"
             assert win._pending_resume_sec == 333.25
-            assert not win.hud.resume_frame.isHidden(), "Должна показаться плашка авто-возобновления"
-            assert "05:33" in win.hud.lbl_resume.text()
-            assert win.hud.btn_resume.text() == "Начать сначала"
+            assert "05:33" in win._osc_resume_text, f"Ожидалось 05:33 в _osc_resume_text, получено: '{win._osc_resume_text}'"
 
             # Нельзя затирать прогресс, пока автоперемотка ещё не приземлилась
             win.mpv.position = 0.0
@@ -670,13 +696,40 @@ def test_auto_resume_and_history() -> None:
             )
             win.open_local_video(local_video)
             assert abs(loaded_calls[-1][1] - 95.0) < 0.01
-            assert "01:35" in win.hud.lbl_resume.text()
+            assert "01:35" in win._osc_resume_text, f"Ожидалось 01:35 в _osc_resume_text, получено: '{win._osc_resume_text}'"
 
             # История должна содержать и .torrent, и локальное видео
             win._refresh_history()
             labels = [win.history_list.item(i).text() for i in range(win.history_list.count())]
             assert any("Series" in lb for lb in labels), f"Нет .torrent в истории: {labels}"
             assert any("Movie" in lb and "Movie.mkv" not in lb for lb in labels), f"Нет локального файла (без .mkv) в истории: {labels}"
+
+            # Проверка EpisodePickerDialog: видимые карточки строк и склонение подзаголовка
+            from PySide6.QtWidgets import QLabel as _QLabel
+            from desktop.dialogs import EpisodePickerDialog
+            from desktop.start_view import ElidedLabel as _ElidedLabel
+            picker = EpisodePickerDialog(
+                title="Test.Release.2160p",
+                episodes=[
+                    {"index": 0, "file_index": 0, "name": "S01E01.mkv", "rel_path": "Season 1/S01E01.mkv", "size": 7_500_000_000},
+                    {"index": 1, "file_index": 1, "name": "S01E02.mkv", "rel_path": "S01E02.mkv", "size": 7_100_000_000},
+                ],
+                store=backend.store,
+                info_hash=real_ih,
+                default_file_index=1,
+                parent=win,
+            )
+            assert picker.list_widget.objectName() == "episodePickerList"
+            assert picker.list_widget.count() == 2
+            sub_texts = [lbl.text() for lbl in picker.findChildren(_QLabel)]
+            assert any("2 видеофайла" in t for t in sub_texts), f"Неверное склонение в подзаголовке: {sub_texts}"
+            for i in range(picker.list_widget.count()):
+                it = picker.list_widget.item(i)
+                w = picker.list_widget.itemWidget(it)
+                assert w is not None, f"У элемента {i} отсутствует itemWidget"
+                elided_texts = [el.text().strip() for el in w.findChildren(_ElidedLabel)]
+                assert any(t for t in elided_texts), f"У элемента {i} пустой ElidedLabel: {elided_texts}"
+            picker.close()
 
             # Проверка авто-перемотки и отсутствия утечки start в реальном mpv.exe
             if shutil.which("ffmpeg"):
@@ -760,7 +813,6 @@ def test_auto_resume_and_history() -> None:
                 finally:
                     real_mpv.stop()
 
-            win.hud.hide()
             win.close()
             app.processEvents()
         finally:
