@@ -120,6 +120,9 @@ class MpvController(QObject):
         self.audio_tracks: list[dict[str, Any]] = []
         self.sub_tracks: list[dict[str, Any]] = []
         self.chapters: list[dict[str, Any]] = []
+        self.cache_ranges: list[tuple[float, float]] = []
+        self._current_url: str = ""
+        self._loudnorm_enabled: bool = False
 
         # Адаптивная перемотка (exact vs keyframes на медленных файлах)
         self._seek_probe_started_at: float | None = None
@@ -157,6 +160,10 @@ class MpvController(QObject):
             "--cache=yes",
             "--demuxer-max-bytes=150MiB",
             "--demuxer-max-back-bytes=50MiB",
+            "--demuxer-readahead-secs=20",
+            "--cache-pause-initial=yes",
+            "--cache-pause-wait=0.5",
+            "--sub-auto=fuzzy",
             "--alang=rus,ru,eng,en,jpn,ja",
             "--slang=rus,ru,eng,en",
             "--sub-pos=90",
@@ -416,6 +423,7 @@ class MpvController(QObject):
             for r in ranges:
                 if isinstance(r, dict) and "start" in r and "end" in r:
                     out.append((float(r["start"]), float(r["end"])))
+            self.cache_ranges = out
             self.cacheRangesChanged.emit(out)
         elif name == "track-list" and isinstance(data, list):
             self._parse_tracks(data)
@@ -524,17 +532,34 @@ class MpvController(QObject):
 
     def load_url(self, url: str, start_sec: float = 0.0) -> None:
         start = max(0.0, float(start_sec or 0.0))
+        self._current_url = str(url or "")
         self.position = 0.0
         self.duration = 0.0
         self.audio_tracks = []
         self.sub_tracks = []
         self.chapters = []
+        self.cache_ranges = []
+        # Сбрасываем сдвиг субтитров между файлами (mpv сохраняет sub-delay глобально)
+        self._send_async(["set_property", "sub-delay", 0.0])
         if start > 0.0:
             # File-local опция loadfile (mpv 0.38+): не утекает на следующую серию
             self._send_async(["loadfile", url, "replace", -1, {"start": f"{start:.2f}"}])
         else:
             self._send_async(["loadfile", url, "replace"])
         self._send_async(["set_property", "pause", False])
+
+    def stop_playback(self) -> None:
+        self._current_url = ""
+        self.position = 0.0
+        self.duration = 0.0
+        self.cache_ranges = []
+        self._send_async(["stop"])
+
+    def _is_sec_cached(self, sec: float) -> bool:
+        for s, e in self.cache_ranges:
+            if s - 0.5 <= sec <= e + 0.5:
+                return True
+        return False
 
     def set_pause(self, paused: bool) -> None:
         self._send_async(["set_property", "pause", bool(paused)])
@@ -550,7 +575,9 @@ class MpvController(QObject):
             mode = "absolute+keyframes"
         else:
             mode = "absolute+exact"
-            if not self._seek_probe_done and not preview and self.duration > 5:
+            is_http = self._current_url.startswith("http://127.0.0.1") or self._current_url.startswith("http://localhost")
+            can_probe = (not is_http) or self._is_sec_cached(sec)
+            if not self._seek_probe_done and not preview and self.duration > 5 and can_probe:
                 self._seek_probe_started_at = time.monotonic()
         self._send_async(["seek", sec, mode])
 
@@ -587,6 +614,22 @@ class MpvController(QObject):
 
     def set_sub_pos(self, pos: int) -> None:
         self._send_async(["set_property", "sub-pos", int(pos)])
+
+    def set_sub_delay(self, delay_sec: float) -> None:
+        self._send_async(["set_property", "sub-delay", round(float(delay_sec), 2)])
+
+    def set_loudnorm(self, enabled: bool) -> None:
+        self._loudnorm_enabled = bool(enabled)
+        if self._loudnorm_enabled:
+            self._send_async(["af", "add", "@tvpnorm:lavfi=[dynaudnorm=f=250:g=15:p=0.9]"])
+        else:
+            self._send_async(["af", "remove", "@tvpnorm"])
+
+    def is_loudnorm_enabled(self) -> bool:
+        return self._loudnorm_enabled
+
+    def screenshot_to_file(self, path: str) -> None:
+        self._send_async(["screenshot-to-file", str(path), "video"])
 
     def send_osc_state(self, payload: dict[str, Any]) -> None:
         """Передаёт актуальное состояние плеера/торрента в desktop/mpv_osc.lua."""

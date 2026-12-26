@@ -68,13 +68,23 @@ LANG_NAMES_RU: dict[str, str] = {
 MATCH_FLOOR = 60
 
 
+UNDEFINED_LANGS = {"und", "unk", "unknown", "none", "mul", "zxx"}
+_TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
+
+
 def norm_lang(lang: str | None) -> str | None:
     if not lang:
         return None
     code = str(lang).strip().lower().split("-", 1)[0].split("_", 1)[0]
-    if not code:
+    if not code or code in UNDEFINED_LANGS:
         return None
     return LANG_ALIASES.get(code, code)
+
+
+def _title_tokens(title: str | None) -> set[str]:
+    if not title:
+        return set()
+    return {tok.lower() for tok in _TOKEN_RE.findall(title) if len(tok) >= 2}
 
 
 def lang_display_ru(lang: str | None) -> str:
@@ -117,6 +127,7 @@ def match_track(
     best_track: dict[str, Any] | None = None
     best_score = -1
 
+    want_title_tokens = _title_tokens(want_title)
     for idx, track in enumerate(track_list):
         score = 0
         t_lang = norm_lang(track.get("lang") or track.get("language"))
@@ -126,8 +137,13 @@ def match_track(
 
         if want_lang and t_lang and want_lang == t_lang:
             score += 100
-        if want_title and t_title and want_title == t_title:
-            score += 60
+        if want_title and t_title:
+            if want_title == t_title:
+                score += 60
+            elif want_title_tokens:
+                t_tokens = _title_tokens(t_title)
+                if t_tokens and (want_title_tokens.issubset(t_tokens) or t_tokens.issubset(want_title_tokens)):
+                    score += 60 if (not want_lang and not t_lang) else 45
         if want_codec and t_codec and want_codec == t_codec:
             score += 12
         if want_forced != t_forced:
@@ -310,9 +326,6 @@ def lookup_external_skip_segments(filename: str, duration_sec: float, timeout: f
         mal_id = int(items[0]["mal_id"])
 
         # 2. Запрашиваем сегменты OP/ED у AniSkip
-        params = urllib.parse.urlencode(
-            {"types[]": "op", "episodeLength": f"{duration_sec:.1f}"}
-        )
         url = f"https://api.aniskip.com/v2/skip-times/{mal_id}/{ep_num}?types=op&types=ed&types=recap&episodeLength={duration_sec:.1f}"
         req2 = urllib.request.Request(url, headers={"User-Agent": "TorrentVideoP/1.0"})
         with urllib.request.urlopen(req2, timeout=timeout) as resp2:

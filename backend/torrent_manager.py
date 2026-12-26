@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 import libtorrent as lt
 
 from backend.mkv_index import element_header_size, parse_cues, parse_segment_head
+from backend.mp4_index import parse_mp4_time_index
 
 logger = logging.getLogger("torrentvideop.torrent")
 
@@ -31,7 +32,17 @@ DHT_ROUTERS = [
     ("dht.aelitis.com", 6881),
 ]
 
-PIECE_CACHE_SIZE = 24
+DEFAULT_PUBLIC_TRACKERS = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+]
+
+PIECE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+PIECE_CACHE_MIN_ITEMS = 2
+STREAM_CHUNK_SIZE = 512 * 1024
+UPLOAD_LIMIT_WHILE_DOWNLOADING = 256 * 1024
 
 
 def _natural_key(text: str) -> list[Any]:
@@ -39,19 +50,49 @@ def _natural_key(text: str) -> list[Any]:
     return [int(p) if p.isdigit() else p for p in parts]
 
 
+def _extract_best_hash(info_hashes: Any) -> str:
+    """Извлекает стабильный hex info_hash для BitTorrent v1/v2/hybrid."""
+    try:
+        if info_hashes is not None:
+            if hasattr(info_hashes, "has_v1") and info_hashes.has_v1():
+                val = str(info_hashes.v1).strip().lower()
+                if val and val != "0" * len(val):
+                    return val
+            if hasattr(info_hashes, "has_v2") and info_hashes.has_v2():
+                val = str(info_hashes.v2).strip().lower()
+                if val and val != "0" * len(val):
+                    return val
+    except Exception:
+        pass
+    return ""
+
+
 def _extract_info_hash(handle: lt.torrent_handle) -> str:
     try:
-        ih = handle.info_hash()
-        return str(ih).lower()
+        if hasattr(handle, "info_hashes"):
+            best = _extract_best_hash(handle.info_hashes())
+            if best:
+                return best
     except Exception:
-        status = handle.status()
-        return str(status.info_hash).lower()
+        pass
+    try:
+        ih = str(handle.info_hash()).strip().lower()
+        if ih and ih != "0" * len(ih):
+            return ih
+    except Exception:
+        pass
+    status = handle.status()
+    return str(status.info_hash).lower()
 
 
 def extract_info_hash_from_magnet(magnet_uri: str) -> str | None:
-    """Извлекает info_hash из magnet-ссылки без запуска загрузки."""
+    """Извлекает info_hash (v1 или v2) из magnet-ссылки без запуска загрузки."""
     try:
         params = lt.parse_magnet_uri((magnet_uri or "").strip())
+        if hasattr(params, "info_hashes"):
+            best = _extract_best_hash(params.info_hashes)
+            if best:
+                return best
         ih = str(params.info_hash).strip().lower()
         if ih and ih != "0" * len(ih):
             return ih
@@ -61,7 +102,7 @@ def extract_info_hash_from_magnet(magnet_uri: str) -> str | None:
 
 
 def extract_info_hash_from_torrent_bytes(raw_bytes: bytes) -> str | None:
-    """Извлекает info_hash из содержимого .torrent-файла."""
+    """Извлекает info_hash (v1 или v2) из содержимого .torrent-файла."""
     if not raw_bytes:
         return None
     try:
@@ -69,8 +110,12 @@ def extract_info_hash_from_torrent_bytes(raw_bytes: bytes) -> str | None:
         if not decoded:
             return None
         ti = lt.torrent_info(decoded)
+        if hasattr(ti, "info_hashes"):
+            best = _extract_best_hash(ti.info_hashes())
+            if best:
+                return best
         ih = str(ti.info_hash()).strip().lower()
-        return ih or None
+        return ih if ih and ih != "0" * len(ih) else None
     except Exception:
         return None
 
@@ -97,14 +142,22 @@ def _parse_magnet_peers(magnet_uri: str) -> list[tuple[str, int]]:
 class TorrentManager:
     """Управляет одной активной раздачей с последовательной загрузкой по сериям."""
 
-    def __init__(self, download_dir: Path, resume_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        download_dir: Path,
+        resume_dir: Path | None = None,
+        on_download_path: Any = None,
+    ) -> None:
         self.download_dir = Path(download_dir).resolve()
         self.download_dir.mkdir(parents=True, exist_ok=True)
         self.resume_dir: Path | None = Path(resume_dir).resolve() if resume_dir else None
         if self.resume_dir is not None:
             self.resume_dir.mkdir(parents=True, exist_ok=True)
+        self._on_download_path = on_download_path
         self._last_resume_save_at: float = 0.0
         self._resume_save_event: asyncio.Event | None = None
+        self._removed_event: asyncio.Event | None = None
+        self._removed_wait_hash: str | None = None
         self._last_partfile_recovery: float = 0.0
         self._partfile_recoveries: int = 0
 
@@ -152,17 +205,22 @@ class TorrentManager:
         self._last_window_update: float = 0.0
         self._seeding_enabled: bool = False
         self._upload_limited: bool = False
+        self._uploads_blocked: bool = False
         self._prefetch_active_episode_index: int | None = None
         self._metadata_ready_event = asyncio.Event()
         self._metadata_processed: bool = False
 
         # Ожидающие чтения кусков: (info_hash, piece_index) -> list[Future]
         self._pending_reads: dict[tuple[str, int], list[asyncio.Future[bytes]]] = {}
-        # LRU-кэш прочитанных кусков в RAM для мгновенных повторных запросов ffprobe/ffmpeg
+        # LRU-кэш прочитанных кусков в RAM с лимитом в байтах
         self._piece_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
-        # Индекс «время -> байт» из Cues MKV: file_index -> (времена, офсеты)
+        self._piece_cache_bytes: int = 0
+        # Поколение активного потока воспроизведения (отсекает старые Range-запросы при перемотке)
+        self._stream_generation: int = 0
+        # Индекс «время -> байт» из Cues MKV / moov MP4: file_index -> (времена, офсеты)
         self._time_index: dict[int, tuple[list[float], list[int]]] = {}
         self._time_index_busy: set[int] = set()
+        self._pending_seek_time: tuple[int, float] | None = None
 
         self._tasks: list[asyncio.Task[Any]] = []
         self._running = False
@@ -281,7 +339,7 @@ class TorrentManager:
             if self._resume_save_event is ev:
                 self._resume_save_event = None
 
-    async def _wait_resume_check(self, timeout: float = 0.5) -> None:
+    async def _wait_resume_check(self, timeout: float = 2.5) -> None:
         if not self._handle or not self._handle.is_valid():
             return
         deadline = time.monotonic() + timeout
@@ -292,11 +350,39 @@ class TorrentManager:
                     return
             except Exception:
                 return
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.015)
 
     def set_download_dir(self, new_dir: Path) -> None:
         self.download_dir = Path(new_dir).resolve()
         self.download_dir.mkdir(parents=True, exist_ok=True)
+
+    def _register_torrent_root(self) -> None:
+        """Регистрирует корневую папку/файл раздачи для безопасной очистки кэша."""
+        if self._on_download_path is None or not self._torrent_info or not self._info_hash:
+            return
+        try:
+            fs = self._torrent_info.files()
+            if fs.num_files() <= 0:
+                return
+            first_rel = fs.file_path(0).replace("\\", "/")
+            top = first_rel.split("/", 1)[0]
+            if top and top not in (".", ".."):
+                root_path = (self._save_path / top).resolve()
+                self._on_download_path(self._info_hash, root_path)
+        except Exception:
+            pass
+
+    def _apply_max_uploads(self, blocked: bool) -> None:
+        if not self._handle or not self._handle.is_valid():
+            return
+        if self._uploads_blocked == blocked:
+            return
+        try:
+            if hasattr(self._handle, "set_max_uploads"):
+                self._handle.set_max_uploads(0 if blocked else -1)
+            self._uploads_blocked = blocked
+        except Exception:
+            pass
 
     def set_seeding_enabled(self, enabled: bool) -> None:
         self._seeding_enabled = bool(enabled)
@@ -304,22 +390,34 @@ class TorrentManager:
             if self._seeding_enabled:
                 self._session.apply_settings({"upload_rate_limit": 0})
                 self._upload_limited = False
+                self._apply_max_uploads(False)
             elif not self._open_pieces:
                 self._session.apply_settings({"upload_rate_limit": 1024})
                 self._upload_limited = True
+                self._apply_max_uploads(True)
+            else:
+                self._session.apply_settings({"upload_rate_limit": UPLOAD_LIMIT_WHILE_DOWNLOADING})
+                self._upload_limited = True
+                self._apply_max_uploads(False)
         except Exception:
             pass
 
     def _sync_upload_limit(self, has_active_downloads: bool) -> None:
         try:
-            if self._seeding_enabled or has_active_downloads:
+            if self._seeding_enabled:
                 if self._upload_limited:
                     self._session.apply_settings({"upload_rate_limit": 0})
                     self._upload_limited = False
+                self._apply_max_uploads(False)
+            elif has_active_downloads:
+                self._session.apply_settings({"upload_rate_limit": UPLOAD_LIMIT_WHILE_DOWNLOADING})
+                self._upload_limited = True
+                self._apply_max_uploads(False)
             else:
                 if not self._upload_limited:
                     self._session.apply_settings({"upload_rate_limit": 1024})
                     self._upload_limited = True
+                self._apply_max_uploads(True)
         except Exception:
             pass
 
@@ -332,10 +430,18 @@ class TorrentManager:
 
     def _cache_put(self, info_hash: str, piece: int, data: bytes) -> None:
         key = (info_hash, piece)
+        prev = self._piece_cache.pop(key, None)
+        if prev is not None:
+            self._piece_cache_bytes -= len(prev)
         self._piece_cache[key] = data
+        self._piece_cache_bytes += len(data)
         self._piece_cache.move_to_end(key)
-        while len(self._piece_cache) > PIECE_CACHE_SIZE:
-            self._piece_cache.popitem(last=False)
+        while (
+            self._piece_cache_bytes > PIECE_CACHE_MAX_BYTES
+            and len(self._piece_cache) > PIECE_CACHE_MIN_ITEMS
+        ):
+            _, removed = self._piece_cache.popitem(last=False)
+            self._piece_cache_bytes -= len(removed)
 
     def _cache_get(self, info_hash: str, piece: int) -> bytes | None:
         key = (info_hash, piece)
@@ -380,6 +486,9 @@ class TorrentManager:
                         logger.debug("save_resume_data_failed: %s", alert.error.message())
                         if self._resume_save_event is not None:
                             self._resume_save_event.set()
+                    elif isinstance(alert, lt.torrent_removed_alert):
+                        if self._removed_event is not None:
+                            self._removed_event.set()
                     elif isinstance(alert, lt.torrent_error_alert):
                         if self._handle and alert.handle == self._handle:
                             msg = alert.error.message()
@@ -419,6 +528,19 @@ class TorrentManager:
                     elif self._metadata_processed and self._active_file_index is not None:
                         # Регулярно подвигаем скользящее окно вперёд от текущего курсора
                         self._apply_sliding_window(self._cursor_piece, force_clear=False)
+                        # Рано строим индекс время->байт, как только готовы head и tail куски
+                        fi = self._active_file_index
+                        if fi not in self._time_index and fi not in self._time_index_busy:
+                            head_ok = all(
+                                self._handle.have_piece(p)
+                                for p in range(self._active_first_piece, self._head_end_piece + 1)
+                            )
+                            tail_ok = all(
+                                self._handle.have_piece(p)
+                                for p in range(self._tail_start_piece, self._active_last_piece + 1)
+                            )
+                            if head_ok and tail_ok:
+                                asyncio.create_task(self.ensure_time_index(fi))
                         # Периодически сохраняем fastresume (раз в 15 секунд)
                         if (
                             self.resume_dir is not None
@@ -438,16 +560,32 @@ class TorrentManager:
                 logger.debug("Исключение в _maintenance_loop: %s", exc)
             await asyncio.sleep(0.25)
 
-    def _clear_active_torrent(self) -> None:
+    async def _remove_active_torrent_async(self) -> None:
+        old_handle = self._handle
+        old_hash = self._info_hash
         self._cancel_pending_reads("Переключение на другую раздачу")
         self._piece_cache.clear()
+        self._piece_cache_bytes = 0
         self._time_index.clear()
         self._time_index_busy.clear()
-        if self._handle and self._handle.is_valid():
+        self._pending_seek_time = None
+        self._stream_generation += 1
+        if old_handle and old_handle.is_valid():
+            ev = asyncio.Event()
+            self._removed_event = ev
+            self._removed_wait_hash = old_hash
             try:
-                self._session.remove_torrent(self._handle)
-            except Exception as exc:
-                logger.debug("Не удалось удалить предыдущий торрент: %s", exc)
+                self._session.remove_torrent(old_handle)
+                await asyncio.wait_for(ev.wait(), timeout=1.5)
+            except (asyncio.TimeoutError, Exception) as exc:
+                logger.debug("Ожидание torrent_removed_alert: %s", exc)
+            finally:
+                if self._removed_event is ev:
+                    self._removed_event = None
+                    self._removed_wait_hash = None
+        self._clear_active_state()
+
+    def _clear_active_state(self) -> None:
         self._handle = None
         self._info_hash = None
         self._torrent_info = None
@@ -465,19 +603,64 @@ class TorrentManager:
         self._deadline_pieces.clear()
         self._preferred_file_index = None
         self._prefetch_active_episode_index = None
+        self._uploads_blocked = False
         self._metadata_processed = False
         self._metadata_ready_event = asyncio.Event()
+
+    def _clear_active_torrent(self) -> None:
+        self._cancel_pending_reads("Переключение на другую раздачу")
+        self._piece_cache.clear()
+        self._piece_cache_bytes = 0
+        self._time_index.clear()
+        self._time_index_busy.clear()
+        self._pending_seek_time = None
+        self._stream_generation += 1
+        if self._handle and self._handle.is_valid():
+            try:
+                self._session.remove_torrent(self._handle)
+            except Exception as exc:
+                logger.debug("Не удалось удалить предыдущий торрент: %s", exc)
+        self._clear_active_state()
+
+    async def stop_active_torrent(self) -> None:
+        """Сохраняет fastresume и полностью останавливает текущую раздачу (кнопка «Остановить»)."""
+        await self.save_resume_data_now(timeout=1.5)
+        await self._remove_active_torrent_async()
+
+    def _reuse_active_torrent_if_same(self, info_hash: str | None, preferred_file_index: int | None) -> bool:
+        if not info_hash or not self._handle or not self._handle.is_valid():
+            return False
+        if self._info_hash != info_hash.lower() or not self._metadata_processed:
+            return False
+        try:
+            st = self._handle.status()
+            if st.errc.value() != 0 or (st.flags & lt.torrent_flags.paused):
+                self._error_message = None
+                self._handle.clear_error()
+                self._handle.resume()
+        except Exception:
+            pass
+        if preferred_file_index is not None:
+            for ep in self._episodes:
+                if int(ep["file_index"]) == int(preferred_file_index):
+                    if int(ep["index"]) != self._active_episode_index:
+                        self.select_episode(int(ep["index"]))
+                    break
+        return True
 
     async def add_magnet(self, magnet_uri: str, preferred_file_index: int | None = None) -> dict[str, Any]:
         magnet_uri = magnet_uri.strip()
         if not magnet_uri.lower().startswith("magnet:"):
             raise ValueError("Ссылка должна начинаться с magnet:")
 
+        ih = extract_info_hash_from_magnet(magnet_uri)
+        if self._reuse_active_torrent_if_same(ih, preferred_file_index):
+            return self.get_status()
+
         await self.save_resume_data_now(timeout=1.5)
-        self._clear_active_torrent()
+        await self._remove_active_torrent_async()
         self._preferred_file_index = preferred_file_index
 
-        ih = extract_info_hash_from_magnet(magnet_uri)
         resume_params = self._load_resume_params(ih)
         used_fastresume = False
         if resume_params is not None and resume_params.ti is not None:
@@ -485,6 +668,11 @@ class TorrentManager:
             used_fastresume = True
         else:
             params = lt.parse_magnet_uri(magnet_uri)
+            try:
+                if not list(params.trackers):
+                    params.trackers = list(DEFAULT_PUBLIC_TRACKERS)
+            except Exception:
+                pass
 
         params.save_path = str(self.download_dir)
         params.flags |= lt.torrent_flags.sequential_download | lt.torrent_flags.default_dont_download
@@ -534,8 +722,11 @@ class TorrentManager:
 
         ti = lt.torrent_info(decoded)
         ih = extract_info_hash_from_torrent_bytes(raw_bytes)
+        if self._reuse_active_torrent_if_same(ih, preferred_file_index):
+            return self.get_status()
+
         await self.save_resume_data_now(timeout=1.5)
-        self._clear_active_torrent()
+        await self._remove_active_torrent_async()
         self._preferred_file_index = preferred_file_index
 
         resume_params = self._load_resume_params(ih)
@@ -622,12 +813,17 @@ class TorrentManager:
                     }
                 )
 
-        # Фильтруем sample-файлы, если в раздаче есть полноценные серии (>= 50 МБ)
-        has_large_video = any(v["size"] >= 50 * 1024 * 1024 for v in raw_videos)
-        if has_large_video:
+        # Фильтруем явные sample/trailer-файлы, если в раздаче есть полноценные серии (>= 100 МБ)
+        max_video_size = max((v["size"] for v in raw_videos), default=0)
+        if max_video_size >= 100 * 1024 * 1024:
+            junk_re = re.compile(r"\b(sample|trailer|ncop|nced)\b", re.IGNORECASE)
             filtered = [
                 v for v in raw_videos
-                if not ("sample" in v["name"].lower() and v["size"] < 35 * 1024 * 1024)
+                if not (
+                    junk_re.search(v["name"])
+                    and v["size"] < 150 * 1024 * 1024
+                    and v["size"] < max_video_size * 0.15
+                )
             ]
             if filtered:
                 raw_videos = filtered
@@ -641,6 +837,7 @@ class TorrentManager:
 
         self._episodes = raw_videos
         self._subtitle_files = raw_subs
+        self._register_torrent_root()
         self._metadata_ready_event.set()
 
         if self._episodes:
@@ -738,6 +935,8 @@ class TorrentManager:
 
         self._active_episode_index = episode_index
         self._active_file_index = file_index
+        self._stream_generation += 1
+        self._pending_seek_time = None
 
         first_req = self._torrent_info.map_file(file_index, 0, 1)
         last_req = self._torrent_info.map_file(file_index, max(0, file_size - 1), 1)
@@ -797,6 +996,7 @@ class TorrentManager:
         clamped = max(0.0, min(0.995, float(ratio)))
         byte_offset = int(clamped * max(0, int(episode["size"]) - 1))
         cursor_piece = int(self._torrent_info.map_file(file_index, byte_offset, 1).piece)
+        self._stream_generation += 1
         self._cursor_piece = max(self._active_first_piece, min(cursor_piece, self._active_last_piece))
         self._apply_sliding_window(self._cursor_piece, force_clear=True)
         self._last_window_update = time.monotonic()
@@ -808,39 +1008,57 @@ class TorrentManager:
         return bytes(buf[:length])
 
     async def ensure_time_index(self, file_index: int) -> bool:
-        """Строит индекс время->байт по Cues MKV/WebM (нужен для точной перемотки и полоски загрузки)."""
+        """Строит индекс время->байт по Cues MKV/WebM или moov/sidx MP4/M4V/MOV."""
         if file_index in self._time_index:
             return True
         if file_index in self._time_index_busy:
             return False
         info = self.get_file_info(file_index)
-        if not info or Path(info["name"]).suffix.lower() not in (".mkv", ".webm"):
+        if not info:
+            return False
+        ext = Path(info["name"]).suffix.lower()
+        if ext not in (".mkv", ".webm", ".mp4", ".m4v", ".mov"):
             return False
         self._time_index_busy.add(file_index)
         active_hash = self._info_hash
         try:
             size = int(info["size"])
-            head = await self._read_range(file_index, 0, min(size, 256 * 1024))
-            seg = parse_segment_head(head)
-            if not seg or seg["cues_rel"] is None:
-                return False
-            cues_abs = seg["segment_start"] + seg["cues_rel"]
-            if cues_abs >= size:
-                return False
-            hdr = await self._read_range(file_index, cues_abs, min(16, size - cues_abs))
-            hs = element_header_size(hdr)
-            if not hs:
-                return False
-            total = min(hs[0] + hs[1], 16 * 1024 * 1024, size - cues_abs)
-            cues_data = await self._read_range(file_index, cues_abs, total)
-            points = parse_cues(cues_data, seg["segment_start"], seg["timescale"])
-            if len(points) < 2 or self._info_hash != active_hash:
-                return False
-            self._time_index[file_index] = ([p[0] for p in points], [p[1] for p in points])
-            logger.info("Индекс время->байт построен: %d точек (file=%d)", len(points), file_index)
+            if ext in (".mp4", ".m4v", ".mov"):
+                idx_pair = await parse_mp4_time_index(
+                    lambda start, length: self._read_range(file_index, start, length),
+                    size,
+                )
+                if not idx_pair or self._info_hash != active_hash:
+                    return False
+                self._time_index[file_index] = idx_pair
+                logger.info("Индекс MP4 время->байт построен: %d точек (file=%d)", len(idx_pair[0]), file_index)
+            else:
+                head = await self._read_range(file_index, 0, min(size, 256 * 1024))
+                seg = parse_segment_head(head)
+                if not seg or seg["cues_rel"] is None:
+                    return False
+                cues_abs = seg["segment_start"] + seg["cues_rel"]
+                if cues_abs >= size:
+                    return False
+                hdr = await self._read_range(file_index, cues_abs, min(16, size - cues_abs))
+                hs = element_header_size(hdr)
+                if not hs:
+                    return False
+                total = min(hs[0] + hs[1], 16 * 1024 * 1024, size - cues_abs)
+                cues_data = await self._read_range(file_index, cues_abs, total)
+                points = parse_cues(cues_data, seg["segment_start"], seg["timescale"])
+                if len(points) < 2 or self._info_hash != active_hash:
+                    return False
+                self._time_index[file_index] = ([p[0] for p in points], [p[1] for p in points])
+                logger.info("Индекс время->байт построен: %d точек (file=%d)", len(points), file_index)
+
+            if self._pending_seek_time is not None and self._pending_seek_time[0] == file_index:
+                pending_t = self._pending_seek_time[1]
+                self._pending_seek_time = None
+                self.seek_to_time(file_index, pending_t)
             return True
         except Exception as exc:
-            logger.info("Не удалось построить индекс Cues: %s", exc)
+            logger.info("Не удалось построить индекс времени: %s", exc)
             return False
         finally:
             self._time_index_busy.discard(file_index)
@@ -872,13 +1090,19 @@ class TorrentManager:
         frac = (byte_offset - offsets[i]) / span
         return times[i] + frac * (times[i + 1] - times[i])
 
+    def set_pending_seek_time(self, file_index: int, t: float) -> None:
+        self._pending_seek_time = (int(file_index), max(0.0, float(t)))
+
     def seek_to_time(self, file_index: int, t: float) -> bool:
-        """Направляет загрузку на реальный байт, соответствующий времени (по Cues)."""
+        """Направляет загрузку на реальный байт, соответствующий времени (по Cues/moov)."""
         if not self._handle or not self._torrent_info or file_index != self._active_file_index:
             return False
         off = self.byte_for_time(file_index, t)
         if off is None:
+            self._pending_seek_time = (int(file_index), max(0.0, float(t)))
             return False
+        self._pending_seek_time = None
+        self._stream_generation += 1
         piece = int(self._torrent_info.map_file(file_index, int(off), 1).piece)
         self._cursor_piece = max(self._active_first_piece, min(piece, self._active_last_piece))
         self._apply_sliding_window(self._cursor_piece, force_clear=True)
@@ -946,13 +1170,20 @@ class TorrentManager:
             if idx >= horizon_count:
                 break
 
-        # Если до конца файла всё уже скачано — докачиваем пропущенное начало после перемотки
+        # Если до конца файла всё уже скачано — докачиваем любые пропущенные куски (backfill) с дедлайнами
         backfill = 0
-        if idx == 0 and start_p > self._active_first_piece:
-            for p in range(self._active_first_piece, start_p):
+        if idx == 0:
+            for p in range(self._active_first_piece, self._active_last_piece + 1):
                 if self._handle.have_piece(p):
                     continue
-                desired[p] = max(desired.get(p, 0), 6)
+                if backfill == 0:
+                    desired[p] = 7
+                    deadlines[p] = 350
+                elif backfill == 1:
+                    desired[p] = 7
+                    deadlines[p] = 600
+                else:
+                    desired[p] = max(desired.get(p, 0), 6)
                 backfill += 1
                 if backfill >= horizon_count:
                     break
@@ -1139,13 +1370,18 @@ class TorrentManager:
         is_head_index_read = pos < head_read_threshold and self._cursor_piece > self._head_end_piece + 2
         is_tail_index_read = pos >= tail_read_threshold and self._cursor_piece < self._tail_start_piece - 2
 
-        if not is_probe and not is_head_index_read and not is_tail_index_read:
+        is_main_stream = (not is_probe) and (not is_head_index_read) and (not is_tail_index_read)
+        my_gen = self._stream_generation
+        if is_main_stream:
             self.update_playback_cursor(file_index, pos)
+            my_gen = self._stream_generation
         t_start = time.monotonic()
         first_chunk_logged = is_probe
 
         while pos <= end_offset:
             if not self._running or not self._handle or self._info_hash != active_hash:
+                return
+            if is_main_stream and self._stream_generation != my_gen:
                 return
 
             req_len = min(end_offset - pos + 1, piece_len)
@@ -1155,6 +1391,8 @@ class TorrentManager:
             piece_data = self._cache_get(active_hash, piece_idx)
             if piece_data is None:
                 if not self._handle.have_piece(piece_idx):
+                    if is_main_stream and self._stream_generation != my_gen:
+                        return
                     # Мгновенный приоритет запрошенному куску и нескольким следующим
                     self._handle.piece_priority(piece_idx, 7)
                     self._open_pieces[piece_idx] = 7
@@ -1172,6 +1410,8 @@ class TorrentManager:
                     wait_start = time.monotonic()
                     while not self._handle.have_piece(piece_idx):
                         if not self._running or not self._handle or self._info_hash != active_hash:
+                            return
+                        if is_main_stream and self._stream_generation != my_gen:
                             return
                         if time.monotonic() - wait_start > 180:
                             raise RuntimeError(f"Превышено время ожидания куска {piece_idx}")
@@ -1191,10 +1431,20 @@ class TorrentManager:
                     "Диагностика: старт чтения offset=%d (кусок %d, курсор %d) -> первые данные через %.2f с",
                     start_offset, piece_idx, self._cursor_piece, time.monotonic() - t_start,
                 )
-            yield chunk
-            pos += len(chunk)
 
-            if not is_probe and not is_head_index_read and not is_tail_index_read and file_index == self._active_file_index:
+            # Отдаём дробными блоками по 512 КБ для быстрого отклика HTTP/mpv
+            sub_pos = 0
+            chunk_len = len(chunk)
+            while sub_pos < chunk_len:
+                if is_main_stream and self._stream_generation != my_gen:
+                    return
+                sub_end = min(chunk_len, sub_pos + STREAM_CHUNK_SIZE)
+                yield chunk[sub_pos:sub_end]
+                sub_pos = sub_end
+
+            pos += chunk_len
+
+            if is_main_stream and self._stream_generation == my_gen and file_index == self._active_file_index:
                 self.update_playback_cursor(file_index, pos)
 
     async def read_entire_file_bytes(self, file_index: int, max_bytes: int = 15 * 1024 * 1024) -> bytes:

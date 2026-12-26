@@ -84,8 +84,15 @@ class StateStore:
                 "download_dir": str(self.default_download_dir),
                 "cleanup_on_exit": False,
                 "seeding_enabled": False,
+                "aniskip_enabled": False,
+                "volume": 100.0,
+                "muted": False,
+                "window_width": 1240,
+                "window_height": 740,
+                "window_maximized": False,
             },
             "history": {},
+            "managed_downloads": [],
         }
 
     def _load(self) -> dict[str, Any]:
@@ -103,6 +110,10 @@ class StateStore:
                 state["settings"].update(parsed["settings"])
             if isinstance(parsed.get("history"), dict):
                 state["history"] = parsed["history"]
+            if isinstance(parsed.get("managed_downloads"), list):
+                state["managed_downloads"] = [
+                    str(p) for p in parsed["managed_downloads"] if isinstance(p, str) and p.strip()
+                ]
             # Убедимся, что папка загрузок существует
             dl_dir = Path(state["settings"]["download_dir"])
             dl_dir.mkdir(parents=True, exist_ok=True)
@@ -127,6 +138,12 @@ class StateStore:
         download_dir: str | None = None,
         cleanup_on_exit: bool | None = None,
         seeding_enabled: bool | None = None,
+        aniskip_enabled: bool | None = None,
+        volume: float | None = None,
+        muted: bool | None = None,
+        window_width: int | None = None,
+        window_height: int | None = None,
+        window_maximized: bool | None = None,
     ) -> dict[str, Any]:
         if download_dir is not None and download_dir.strip():
             target = Path(download_dir.strip()).expanduser().resolve()
@@ -136,8 +153,68 @@ class StateStore:
             self._state["settings"]["cleanup_on_exit"] = bool(cleanup_on_exit)
         if seeding_enabled is not None:
             self._state["settings"]["seeding_enabled"] = bool(seeding_enabled)
+        if aniskip_enabled is not None:
+            self._state["settings"]["aniskip_enabled"] = bool(aniskip_enabled)
+        if volume is not None:
+            self._state["settings"]["volume"] = round(max(0.0, min(130.0, float(volume))), 1)
+        if muted is not None:
+            self._state["settings"]["muted"] = bool(muted)
+        if window_width is not None and int(window_width) >= 600:
+            self._state["settings"]["window_width"] = int(window_width)
+        if window_height is not None and int(window_height) >= 400:
+            self._state["settings"]["window_height"] = int(window_height)
+        if window_maximized is not None:
+            self._state["settings"]["window_maximized"] = bool(window_maximized)
         self._save()
         return self.get_settings()
+
+    def register_managed_download(self, path: str | Path, info_hash: str | None = None) -> None:
+        """Регистрирует путь раздачи, который безопасно удалять при очистке кэша."""
+        if not path:
+            return
+        resolved = str(Path(path).resolve())
+        norm_new = os.path.normcase(resolved)
+        managed: list[str] = list(self._state.get("managed_downloads") or [])
+        changed = False
+        if not any(os.path.normcase(p) == norm_new for p in managed):
+            managed.append(resolved)
+            self._state["managed_downloads"] = managed
+            changed = True
+        if info_hash:
+            key = _normalize_history_key(info_hash)
+            entry = self._state["history"].get(key)
+            if isinstance(entry, dict) and entry.get("managed_path") != resolved:
+                entry["managed_path"] = resolved
+                changed = True
+        if changed:
+            self._save()
+
+    def get_managed_downloads(self) -> list[Path]:
+        """Возвращает список зарегистрированных путей загрузок."""
+        result: list[Path] = []
+        seen: set[str] = set()
+        for raw in self._state.get("managed_downloads") or []:
+            if not raw:
+                continue
+            p = Path(raw)
+            norm = os.path.normcase(str(p))
+            if norm not in seen:
+                seen.add(norm)
+                result.append(p)
+        return result
+
+    def clear_managed_downloads(self) -> None:
+        self._state["managed_downloads"] = []
+        self._save()
+
+    def remove_history_entry(self, info_hash: str) -> dict[str, Any] | None:
+        """Удаляет запись из истории просмотров и возвращает удалённый словарь."""
+        key = _normalize_history_key(info_hash)
+        removed = self._state["history"].pop(key, None)
+        if removed is not None:
+            self._save()
+            return dict(removed)
+        return None
 
     def save_torrent_copy(self, info_hash: str, raw_bytes: bytes) -> Path:
         """Сохраняет копию .torrent-файла в data/torrents для повторного запуска из истории."""

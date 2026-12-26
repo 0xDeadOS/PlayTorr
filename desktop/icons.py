@@ -232,6 +232,37 @@ ICONS: dict[str, str] = {
         '<path d="M3 3v5h5"/>'
         "</svg>"
     ),
+    "clipboard": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.9" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="5" y="4.5" width="14" height="16.5" rx="2.2"/>'
+        '<path d="M9 4.5V3.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1"/>'
+        '<path d="M9 11h6"/>'
+        '<path d="M9 15h4"/>'
+        "</svg>"
+    ),
+    "camera": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.9" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M4 8.5A2 2 0 0 1 6 6.5h2.2l1.4-2h4.8l1.4 2H18a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>'
+        '<circle cx="12" cy="13" r="3.4"/>'
+        "</svg>"
+    ),
+    "info": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.9" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<circle cx="12" cy="12" r="9"/>'
+        '<path d="M12 11v5"/>'
+        '<circle cx="12" cy="7.8" r="0.8" fill="{c}" stroke="none"/>'
+        "</svg>"
+    ),
+    "pin": (
+        '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.9" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M12 17v4"/>'
+        '<path d="M8 4h8l-1.2 5.5L17 12v1.5H7V12l2.2-2.5L8 4z"/>'
+        "</svg>"
+    ),
 }
 
 _PIXMAP_CACHE: dict[tuple[str, int, str, float], QPixmap] = {}

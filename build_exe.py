@@ -78,6 +78,7 @@ def run_pyinstaller() -> Path:
         "--collect-binaries", "libtorrent",
         "--hidden-import", "libtorrent",
         "--hidden-import", "PySide6.QtSvg",
+        "--hidden-import", "PySide6.QtNetwork",
         "--exclude-module", "tkinter",
         "--exclude-module", "unittest",
         str(PROJECT_ROOT / "desktop_app.py"),

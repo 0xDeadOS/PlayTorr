@@ -4,24 +4,30 @@ from __future__ import annotations
 
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
+import warnings
 from pathlib import Path
 
 import libtorrent as lt
-import requests
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app import EmbeddedBackendServer
+from backend.mp4_index import parse_moov_bytes
 from backend.smart_features import (
     UndoSeekStack,
     describe_track,
     match_track,
+    norm_lang,
     skip_kind,
     step_speed,
 )
@@ -34,7 +40,11 @@ def _free_port() -> int:
 
 
 def test_smart_features() -> None:
-    print("[1/4] Проверка smart_features (главы, подбор дорожек, скорости, UndoSeek)...")
+    print("[1/7] Проверка smart_features (главы, подбор дорожек, norm_lang, скорости, UndoSeek)...")
+    assert norm_lang("und") is None, "Неопределённый язык 'und' должен нормализоваться в None"
+    assert norm_lang("unk") is None
+    assert norm_lang("rus") == "ru"
+    assert norm_lang("jpn") == "ja"
     assert skip_kind("01. Opening") == "intro"
     assert skip_kind("Opening Theme") == "intro"
     assert skip_kind("Заставка") == "intro"
@@ -65,6 +75,14 @@ def test_smart_features() -> None:
     matched_f = match_track(ep2_audio, wish_forced)
     assert matched_f is not None and matched_f["id"] == 4, f"Неверный подбор forced-дорожки: {matched_f}"
 
+    # При lang='und' подбор должен опираться на название (а не на +100 баллов за совпадение 'und')
+    und_tracks = [
+        {"id": 1, "lang": "und", "title": "Original Eng", "codec": "aac", "forced": False},
+        {"id": 2, "lang": "und", "title": "DUB [LostFilm.tv]", "codec": "ac3", "forced": False},
+    ]
+    matched_und = match_track(und_tracks, {"lang": "und", "title": "LostFilm", "codec": None, "forced": False, "index": 0})
+    assert matched_und is not None and matched_und["id"] == 2, f"Неверный подбор und-дорожки: {matched_und}"
+
     assert step_speed(1.0, 1) == 1.25
     assert step_speed(1.0, -1) == 0.75
     assert step_speed(4.0, 1) == 4.0
@@ -79,7 +97,7 @@ def test_smart_features() -> None:
 
 
 def test_ui_geometry_and_icons() -> None:
-    print("[2/5] Проверка векторных SVG-иконок и геометрии OverlayHUD (без выхода за окно)...")
+    print("[2/7] Проверка векторных SVG-иконок и геометрии OverlayHUD (без выхода за окно)...")
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QPushButton
     from desktop.icons import ICONS, svg_pixmap
@@ -197,7 +215,7 @@ def test_ui_geometry_and_icons() -> None:
 
 
 def test_head_and_prefetch() -> None:
-    print("[3/5] Проверка HEAD /api/raw и Next-Episode Prefetch после 100% 1-й серии...")
+    print("[3/7] Проверка HEAD /api/raw, переиспользования торрента, безопасного кэша и Next-Episode Prefetch...")
     work_dir = Path(tempfile.mkdtemp(prefix="tvp_prefetch_"))
     seeder: lt.session | None = None
     backend: EmbeddedBackendServer | None = None
@@ -232,11 +250,12 @@ def test_head_and_prefetch() -> None:
         ih = st["info_hash"]
         url = backend.raw_stream_url(ih, 0, "Show.S01E01.mkv")
 
-        # Проверка HEAD
-        hr = requests.head(url, timeout=5)
-        assert hr.status_code == 200, f"HEAD status={hr.status_code}"
-        assert hr.headers.get("Accept-Ranges") == "bytes"
-        assert "matroska" in hr.headers.get("Content-Type", "")
+        # Проверка HEAD через стандартный urllib.request (без зависимости от requests)
+        req_head = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req_head, timeout=5) as hr:
+            assert hr.status == 200, f"HEAD status={hr.status}"
+            assert hr.headers.get("Accept-Ranges") == "bytes"
+            assert "matroska" in hr.headers.get("Content-Type", "")
 
         # Ждём 100% 1-й серии и автоматического старта предзагрузки 2-й серии
         prefetched = False
@@ -280,9 +299,28 @@ def test_head_and_prefetch() -> None:
             assert st2["file_progress"] >= 1.0, (
                 f"fastresume не восстановил прогресс 1-й серии без сидеров: {st2['file_progress']}"
             )
+
+            # Проверка переиспользования активного торрента (без пересоздания хэндла)
+            orig_handle = backend2.torrent._handle
+            st_reuse = backend2.call_async(
+                backend2.torrent.add_torrent_bytes(raw_torrent, source_name="two.torrent", preferred_file_index=0)
+            )
+            assert backend2.torrent._handle == orig_handle, "Активный торрент не должен пересоздаваться при том же info_hash!"
+            assert st_reuse["info_hash"] == ih
+
+            # Проверка безопасной очистки кэша (посторонний файл пользователя обязан выжить)
+            user_file = work_dir / "dl" / "my_personal_file.txt"
+            user_file.write_text("KEEP ME", encoding="utf-8")
+            freed = backend2.clear_cache_sync()
+            assert freed > 0, "Ожидалось освобождение байтов кэша торрента"
+            assert user_file.is_file() and user_file.read_text(encoding="utf-8") == "KEEP ME", (
+                "КРИТИЧЕСКИЙ БАГ: очистка кэша удалила посторонний файл пользователя!"
+            )
+            assert not (work_dir / "dl" / "TwoEps").exists(), "Папка управляемого торрента должна быть удалена"
         finally:
             backend2.shutdown()
-        print("      OK: HEAD=200 (matroska), Next-Episode Prefetch и fastresume активны")
+
+        print("      OK: HEAD=200 (matroska), Next-Episode Prefetch, fastresume, reuse и безопасный кэш активны")
     finally:
         if backend is not None:
             backend.shutdown()
@@ -291,8 +329,74 @@ def test_head_and_prefetch() -> None:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def test_mp4_index_and_local_playlist() -> None:
+    print("[4/7] Проверка mp4_index.py, удаления из истории и автоплейлиста локальной папки...")
+
+    def _box(btype: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", 8 + len(payload)) + btype + payload
+
+    # Синтетический moov с одной видеодорожкой (2 кадра/чанка: t=0s @ off=100, t=2s @ off=5100)
+    mdhd = _box(b"mdhd", struct.pack(">IIII", 0, 0, 0, 1000))
+    hdlr = _box(b"hdlr", struct.pack(">II", 0, 0) + b"vide" + b"\x00" * 12)
+    stts = _box(b"stts", struct.pack(">IIII", 0, 1, 3, 2000))
+    stsc = _box(b"stsc", struct.pack(">IIIII", 0, 1, 1, 1, 1))
+    stsz = _box(b"stsz", struct.pack(">III", 0, 5000, 3))
+    stco = _box(b"stco", struct.pack(">IIIII", 0, 3, 100, 5100, 10100))
+    stss = _box(b"stss", struct.pack(">IIII", 0, 2, 1, 3))
+    stbl = _box(b"stbl", stts + stsc + stsz + stco + stss)
+    minf = _box(b"minf", stbl)
+    mdia = _box(b"mdia", mdhd + hdlr + minf)
+    trak = _box(b"trak", mdia)
+    moov_payload = trak
+
+    pts = parse_moov_bytes(moov_payload, min_step_sec=1.0)
+    assert len(pts) == 2, f"Ожидалось 2 ключевые точки MP4, получено: {pts}"
+    assert pts[0] == (0.0, 100) and pts[1] == (4.0, 10100), f"Неверные точки MP4: {pts}"
+
+    # Проверка удаления из истории и локального автоплейлиста
+    from PySide6.QtWidgets import QApplication
+    from backend.state_store import StateStore, local_history_key
+    from desktop.ui_main import MainWindow
+
+    work_dir = Path(tempfile.mkdtemp(prefix="tvp_local_pl_"))
+    try:
+        series_dir = work_dir / "Season1"
+        series_dir.mkdir(parents=True, exist_ok=True)
+        ep1 = series_dir / "Show E01.mkv"
+        ep2 = series_dir / "Show E02.mkv"
+        ep10 = series_dir / "Show E10.mkv"
+        for f in (ep1, ep2, ep10):
+            f.write_bytes(b"v" * 256)
+
+        store = StateStore(work_dir, data_dir=work_dir / "data", download_dir=work_dir / "dl")
+        k1 = local_history_key(ep1)
+        store.update_progress(k1, ep1.name, position_sec=40.0, duration_sec=600.0, source_kind="local", magnet_or_source=str(ep1))
+        assert store.get_progress(k1) is not None
+        assert store.remove_history_entry(k1) is not None
+        assert store.get_progress(k1) is None
+
+        app = QApplication.instance() or QApplication([])
+        backend = EmbeddedBackendServer(port=0, data_dir=work_dir / "data", download_dir=work_dir / "dl")
+        backend.start()
+        try:
+            win = MainWindow(backend)
+            win._mpv_started = True
+            win.mpv.load_url = lambda url, start_sec=0.0: None
+            win.open_local_video(ep1)
+            names = [e["name"] for e in win._episodes]
+            assert names == ["Show E01.mkv", "Show E02.mkv", "Show E10.mkv"], f"Неверная натуральная сортировка: {names}"
+            win.hud.hide()
+            win.close()
+            app.processEvents()
+        finally:
+            backend.shutdown()
+        print("      OK: mp4_index.py, remove_history_entry и локальный плейлист работают")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def test_auto_resume_and_history() -> None:
-    print("[4/6] Проверка авто-возобновления, раздельного прогресса серий, копий .torrent и локальных файлов...")
+    print("[5/7] Проверка авто-возобновления, раздельного прогресса серий, копий .torrent и локальных файлов...")
     import json
     from PySide6.QtWidgets import QApplication
     from backend.state_store import (
@@ -467,15 +571,21 @@ def test_auto_resume_and_history() -> None:
                     real_mpv.start(int(win.video_surface.winId()), native_osc=True)
                     real_mpv.send_osc_state(
                         {
-                            "title": "Test Video",
+                            "title": "Тестовое видео с кириллицей (4K HDR)",
                             "source_kind": "torrent",
                             "speed_text": "↓ 5.0 МБ/с",
-                            "peers_text": "Пиры: 4",
+                            "peers_text": "Пиры: 4 / Сиды: 2",
                             "prog_text": "30%",
                             "downloaded_ranges": [[0.0, 0.3], [0.5, 0.6]],
-                            "episodes": [],
+                            "chapters": [{"start": 0.0, "end": 5.0, "title": "Заставка"}, {"start": 5.0, "end": 10.0, "title": "Серия 1"}],
+                            "audio_tracks": [{"id": 1, "label": "1. Русский — LostFilm (EAC3 5.1)", "selected": True}],
+                            "sub_tracks": [{"id": 1, "label": "1. Русский [Forced] (ASS)", "selected": False}],
+                            "episodes": [{"index": 0, "name": "Серия 1.mkv", "size_text": "1.2 ГБ", "status_text": "Загружено 30%", "watch_text": "на 05:33", "progress_pct": 30, "is_active": True}],
                         }
                     )
+                    real_mpv.send_osc_command("open-menu-audio")
+                    real_mpv.send_osc_command("open-menu-sub")
+                    real_mpv.send_osc_command("close-drawer")
                     real_mpv.ping_osc("verify")
                     pong_deadline = time.monotonic() + 3.0
                     while time.monotonic() < pong_deadline and not any(
@@ -533,9 +643,9 @@ def test_auto_resume_and_history() -> None:
 def test_exe_self_test() -> None:
     exe_path = PROJECT_ROOT / "dist" / "TorrentVideoP" / "TorrentVideoP.exe"
     if not exe_path.is_file():
-        print("[5/6] Пропуск теста .exe (ещё не собран)")
+        print("[6/7] Пропуск теста .exe (ещё не собран)")
         return
-    print(f"[5/6] Запуск {exe_path} --self-test ...")
+    print(f"[6/7] Запуск {exe_path} --self-test ...")
     tmp = Path(tempfile.mkdtemp(prefix="tvp_selftest_"))
     try:
         proc = subprocess.run(
@@ -554,9 +664,10 @@ def main() -> int:
     test_smart_features()
     test_ui_geometry_and_icons()
     test_head_and_prefetch()
+    test_mp4_index_and_local_playlist()
     test_auto_resume_and_history()
     test_exe_self_test()
-    print("[6/6] === ВСЕ DESKTOP-ПРОВЕРКИ УСПЕШНО ПРОЙДЕНЫ ===")
+    print("[7/7] === ВСЕ DESKTOP-ПРОВЕРКИ УСПЕШНО ПРОЙДЕНЫ ===")
     return 0
 
 

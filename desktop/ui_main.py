@@ -6,17 +6,24 @@ import ctypes
 import json
 import logging
 import os
+import re
+import subprocess
 import tempfile
 import threading
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAction,
     QColor,
+    QCursor,
     QDragEnterEvent,
     QDropEvent,
     QFontMetrics,
+    QGuiApplication,
     QIcon,
     QKeyEvent,
     QMouseEvent,
@@ -35,6 +42,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -46,7 +54,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import EmbeddedBackendServer, _get_dir_size
+from app import (
+    EmbeddedBackendServer,
+    delete_managed_path,
+    get_managed_cache_size,
+)
 from backend.smart_features import (
     SPEED_LADDER,
     UndoSeekStack,
@@ -72,6 +84,60 @@ logger = logging.getLogger("torrentvideop.ui")
 
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".flv"}
 SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
+_NATURAL_RE = re.compile(r"(\d+)")
+
+# Windows Virtual-Key коды для раскладконезависимых хоткеев (ЙЦУКЕН <-> QWERTY)
+_VK_TO_KEY = {
+    0x4B: Qt.Key.Key_K,
+    0x4D: Qt.Key.Key_M,
+    0x46: Qt.Key.Key_F,
+    0x4E: Qt.Key.Key_N,
+    0x50: Qt.Key.Key_P,
+    0x43: Qt.Key.Key_C,
+    0x45: Qt.Key.Key_E,
+    0x48: Qt.Key.Key_H,
+    0x5A: Qt.Key.Key_Z,
+    0x58: Qt.Key.Key_X,
+    0x53: Qt.Key.Key_S,
+    0x49: Qt.Key.Key_I,
+    0x4A: Qt.Key.Key_J,
+    0x4C: Qt.Key.Key_L,
+    0xDB: Qt.Key.Key_BracketLeft,
+    0xDD: Qt.Key.Key_BracketRight,
+    0xBC: Qt.Key.Key_Comma,
+    0xBE: Qt.Key.Key_Period,
+}
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+
+def _natural_sort_key(text: str) -> list[Any]:
+    return [int(p) if p.isdigit() else p for p in _NATURAL_RE.split(text.lower())]
+
+
+def _set_prevent_sleep(prevent: bool) -> None:
+    if os.name != "nt":
+        return
+    try:
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if prevent else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def _reveal_in_explorer(path: Path) -> None:
+    if os.name != "nt":
+        return
+    try:
+        resolved = path.resolve()
+        if resolved.is_file():
+            subprocess.Popen(["explorer", "/select,", str(resolved)])
+        elif resolved.is_dir():
+            subprocess.Popen(["explorer", str(resolved)])
+    except Exception:
+        pass
 
 
 def format_bytes(num: int | float) -> str:
@@ -755,6 +821,10 @@ class SettingsDialog(QDialog):
         self.cleanup_cb.setChecked(bool(settings.get("cleanup_on_exit", False)))
         dl_l.addWidget(self.cleanup_cb)
 
+        self.aniskip_cb = QCheckBox("Искать таймкоды заставок аниме через AniSkip (если нет глав)")
+        self.aniskip_cb.setChecked(bool(settings.get("aniskip_enabled", False)))
+        dl_l.addWidget(self.aniskip_cb)
+
         layout.addWidget(dl_card)
 
         # Карточка 2: Кэш на диске
@@ -802,7 +872,7 @@ class SettingsDialog(QDialog):
         layout.addLayout(footer)
 
     def _refresh_cache_size(self) -> None:
-        size = _get_dir_size(self.backend.store.get_download_dir())
+        size = get_managed_cache_size(self.backend.store, resume_dir=self.backend.torrent.resume_dir)
         self.cache_lbl.setText(format_bytes(size))
 
     def _browse_dir(self) -> None:
@@ -814,7 +884,7 @@ class SettingsDialog(QDialog):
         ans = QMessageBox.question(
             self,
             "Очистка кэша",
-            "Удалить все загруженные файлы из папки кэша?",
+            "Удалить загруженные файлы раздач TorrentVideoP? Посторонние файлы в папке не затрагиваются.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:
@@ -827,6 +897,7 @@ class SettingsDialog(QDialog):
             download_dir=self.dir_input.text().strip() or None,
             cleanup_on_exit=self.cleanup_cb.isChecked(),
             seeding_enabled=self.seeding_cb.isChecked(),
+            aniskip_enabled=self.aniskip_cb.isChecked(),
         )
         self.backend.torrent.set_download_dir(self.backend.store.get_download_dir())
         self.backend.torrent.set_seeding_enabled(bool(updated.get("seeding_enabled", False)))
@@ -1543,15 +1614,27 @@ class MainWindow(QMainWindow):
     """Главное нативное окно TorrentVideoP."""
 
     externalSkipReady = Signal(str, list)  # source_key, chapters
+    subtitleDownloaded = Signal(str, str, str)  # expected_source_key, file_path, title
 
     def __init__(self, backend: EmbeddedBackendServer, startup_target: str | None = None) -> None:
         super().__init__()
         self.backend = backend
         self.setWindowTitle("TorrentVideoP")
-        self.resize(1240, 740)
+        saved_settings = self.backend.store.get_settings()
+        win_w = max(780, int(saved_settings.get("window_width", 1240) or 1240))
+        win_h = max(480, int(saved_settings.get("window_height", 740) or 740))
+        self.resize(win_w, win_h)
         self.setMinimumSize(780, 480)
         self.setAcceptDrops(True)
         self.setStyleSheet(APP_QSS)
+        self._restore_maximized = bool(saved_settings.get("window_maximized", False))
+        self._saved_volume = max(0.0, min(130.0, float(saved_settings.get("volume", 100.0) or 100.0)))
+        self._saved_muted = bool(saved_settings.get("muted", False))
+        self._always_on_top = False
+        self._is_buffering = False
+        self._sub_delay_sec = 0.0
+        self._last_preview_seek_ts = 0.0
+        self._last_saved_vol_state: tuple[int, bool] | None = None
 
         icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
         if icon_path.is_file():
@@ -1589,6 +1672,7 @@ class MainWindow(QMainWindow):
         self._hold_prev_speed: float | None = None
         self._next_ep_countdown = 0
         self._temp_subs_dir = Path(tempfile.gettempdir()) / "torrentvideop_subs"
+        self._cleanup_old_temp_subs()
 
         # Режим нативного OSC внутри mpv (desktop/mpv_osc.lua)
         self._native_osc = True
@@ -1703,8 +1787,15 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.start_magnet_input = QLineEdit()
-        self.start_magnet_input.setPlaceholderText("Вставьте magnet-ссылку и нажмите Enter…")
+        self.start_magnet_input.setPlaceholderText("Вставьте magnet-ссылку или URL на .torrent…")
         self.start_magnet_input.returnPressed.connect(self._on_start_magnet)
+        btn_paste = QPushButton("Вставить")
+        btn_paste.setIcon(svg_icon("clipboard", size=14, color="#d4d8e0", active_color="#ffffff"))
+        btn_paste.setIconSize(QSize(14, 14))
+        btn_paste.setMinimumHeight(38)
+        btn_paste.setToolTip("Вставить ссылку из буфера обмена (Ctrl+V)")
+        btn_paste.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_paste.clicked.connect(self._paste_from_clipboard)
         btn_go = QPushButton("Смотреть")
         btn_go.setObjectName("primaryBtn")
         btn_go.setIcon(svg_icon("play", size=14, color="#0d0e11", active_color="#000000"))
@@ -1713,6 +1804,7 @@ class MainWindow(QMainWindow):
         btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_go.clicked.connect(self._on_start_magnet)
         row.addWidget(self.start_magnet_input, 1)
+        row.addWidget(btn_paste)
         row.addWidget(btn_go)
         cl.addLayout(row)
 
@@ -1743,6 +1835,36 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(card)
 
+        # Баннер активной сессии при возврате на Главную
+        self.active_session_card = QFrame()
+        self.active_session_card.setObjectName("sectionCard")
+        as_l = QHBoxLayout(self.active_session_card)
+        as_l.setContentsMargins(14, 10, 14, 10)
+        as_l.setSpacing(10)
+        as_txt = QVBoxLayout()
+        as_txt.setSpacing(2)
+        self.lbl_active_title = ElidedLabel("Активная сессия", elide_mode=Qt.TextElideMode.ElideMiddle)
+        self.lbl_active_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #f2f4f8; border: none; background: transparent;")
+        self.lbl_active_meta = QLabel("")
+        self.lbl_active_meta.setStyleSheet("font-size: 11px; color: #38bdf8; border: none; background: transparent;")
+        as_txt.addWidget(self.lbl_active_title)
+        as_txt.addWidget(self.lbl_active_meta)
+        btn_resume_session = QPushButton("Вернуться")
+        btn_resume_session.setObjectName("primaryBtn")
+        btn_resume_session.setMinimumHeight(32)
+        btn_resume_session.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_resume_session.clicked.connect(self._return_to_active_session)
+        btn_stop_session = QPushButton("Остановить")
+        btn_stop_session.setObjectName("dangerBtn")
+        btn_stop_session.setMinimumHeight(32)
+        btn_stop_session.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_stop_session.clicked.connect(self._stop_active_session)
+        as_l.addLayout(as_txt, 1)
+        as_l.addWidget(btn_resume_session)
+        as_l.addWidget(btn_stop_session)
+        self.active_session_card.hide()
+        layout.addWidget(self.active_session_card)
+
         # Секция «Продолжить просмотр»
         self.history_section = QWidget()
         hs_l = QVBoxLayout(self.history_section)
@@ -1767,6 +1889,8 @@ class MainWindow(QMainWindow):
         self.history_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.history_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.history_list.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.history_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.history_list.customContextMenuRequested.connect(self._on_history_context_menu)
         self.history_list.itemClicked.connect(self._on_history_clicked)
         hs_l.addWidget(self.history_list, 1)
 
@@ -1796,6 +1920,7 @@ class MainWindow(QMainWindow):
         self.mpv.errorOccurred.connect(self._on_mpv_error)
         self.mpv.clientMessage.connect(self._on_mpv_client_message)
         self.externalSkipReady.connect(self._apply_external_skip_segments)
+        self.subtitleDownloaded.connect(self._on_subtitle_downloaded)
 
         # Кнопки HUD
         self.hud.btn_play.clicked.connect(self.mpv.toggle_pause)
@@ -1820,7 +1945,7 @@ class MainWindow(QMainWindow):
         self.hud.btn_next_now.clicked.connect(self._play_next_now)
         self.hud.btn_next_cancel.clicked.connect(self._cancel_next_ep)
 
-        self.hud.timeline.seekPreview.connect(lambda t: self.mpv.seek(t, preview=True))
+        self.hud.timeline.seekPreview.connect(self._on_timeline_preview)
         self.hud.timeline.seekCommitted.connect(lambda t: self.seek_absolute(t, record_undo=True))
 
     def ensure_mpv_started(self) -> None:
@@ -1829,10 +1954,16 @@ class MainWindow(QMainWindow):
         hwnd = int(self.video_surface.winId())
         self.mpv.start(hwnd, native_osc=self._native_osc)
         self._mpv_started = True
+        self.mpv.set_volume(self._saved_volume)
+        if self._saved_muted:
+            self.mpv.set_mute(True)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         _enable_windows_dark_titlebar(self)
+        if self._restore_maximized:
+            self._restore_maximized = False
+            self.showMaximized()
         if not self._mpv_started:
             try:
                 self.ensure_mpv_started()
@@ -1898,18 +2029,74 @@ class MainWindow(QMainWindow):
         if t.lower().startswith("magnet:"):
             self.open_magnet(t)
             return
+        if t.lower().startswith(("http://", "https://")):
+            self._open_torrent_url(t)
+            return
         p = Path(t)
+        if p.is_dir():
+            videos = self._scan_folder_videos(p)
+            if videos:
+                self.open_local_video(videos[0])
+            else:
+                QMessageBox.information(self, "Нет видео", f"В папке не найдено видеофайлов:\n{p}")
+            return
         if p.is_file():
             ext = p.suffix.lower()
             if ext == ".torrent":
                 self.open_torrent_file(p)
+            elif ext in SUB_EXTS and self._mode == "player":
+                self.ensure_mpv_started()
+                self.mpv.add_subtitle(str(p.resolve()), title=p.name, select=True)
+                self._show_osd(f"Субтитры подключены: {p.name}")
             elif ext in VIDEO_EXTS:
                 self.open_local_video(p)
+
+    def _scan_folder_videos(self, folder: Path) -> list[Path]:
+        if not folder.is_dir():
+            return []
+        files: list[Path] = []
+        try:
+            for entry in folder.iterdir():
+                if entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
+                    files.append(entry.resolve())
+        except OSError:
+            return []
+        files.sort(key=lambda p: _natural_sort_key(p.name))
+        return files
+
+    def _paste_from_clipboard(self) -> None:
+        text = (QGuiApplication.clipboard().text() or "").strip()
+        if not text:
+            return
+        self.start_magnet_input.setText(text)
+        if text.lower().startswith(("magnet:", "http://", "https://")) or Path(text).exists():
+            self.open_target(text)
+
+    def _open_torrent_url(self, url: str) -> None:
+        self.ensure_mpv_started()
+        self._set_buffer_text("Скачивание .torrent файла...")
+        self._enter_player_mode()
+
+        def _fetch() -> None:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "TorrentVideoP/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read(10 * 1024 * 1024 + 1)
+                if len(raw) > 10 * 1024 * 1024:
+                    raise ValueError("Файл .torrent слишком большой (> 10 МБ)")
+                tmp_path = self._temp_subs_dir / f"remote_{int(time.time())}.torrent"
+                self._temp_subs_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path.write_bytes(raw)
+                QTimer.singleShot(0, self, lambda p=tmp_path: self.open_torrent_file(p))
+            except Exception as exc:
+                QTimer.singleShot(0, self, lambda e=str(exc): (self._set_buffer_text(""), QMessageBox.warning(self, "Ошибка загрузки", e)))
+
+        threading.Thread(target=_fetch, daemon=True).start()
 
     def _on_start_magnet(self) -> None:
         text = self.start_magnet_input.text().strip()
         if text:
-            self.open_magnet(text)
+            self.open_target(text)
 
     def _pick_torrent_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Открыть .torrent", "", "Торренты (*.torrent)")
@@ -2001,7 +2188,7 @@ class MainWindow(QMainWindow):
             self.hud.buffer_badge.hide()
             QMessageBox.warning(self, "Ошибка", str(exc))
 
-    def open_local_video(self, path: Path) -> None:
+    def open_local_video(self, path: Path, build_playlist: bool = True) -> None:
         self.ensure_mpv_started()
         self._save_progress()
         self._cancel_next_ep()
@@ -2030,25 +2217,57 @@ class MainWindow(QMainWindow):
             magnet_or_source=str(resolved),
             source_kind="local",
         )
+        # Автоплейлист соседних видеофайлов в локальной папке
+        if build_playlist:
+            siblings = self._scan_folder_videos(resolved.parent)
+            if len(siblings) >= 2:
+                self._episodes = []
+                for idx, fpath in enumerate(siblings):
+                    is_act = os.path.normcase(str(fpath)) == os.path.normcase(str(resolved))
+                    try:
+                        fsize = int(fpath.stat().st_size)
+                    except OSError:
+                        fsize = 0
+                    self._episodes.append(
+                        {
+                            "index": idx,
+                            "file_index": idx,
+                            "name": fpath.name,
+                            "rel_path": fpath.name,
+                            "path": str(fpath),
+                            "size": fsize,
+                            "progress": 1.0,
+                            "is_active": is_act,
+                            "is_prefetching": False,
+                        }
+                    )
+                    if is_act:
+                        self._active_episode_index = idx
+                        self._active_file_index = idx
+        has_local_playlist = len(self._episodes) >= 2
         self._osc_title = resolved.name
         self._osc_ranges = [[0.0, 1.0]]
         self._osc_speed_text = ""
         self._osc_peers_text = ""
         self._osc_prog_text = ""
+        self._is_buffering = False
         self._set_buffer_text("")
         self.hud.lbl_title.setText(resolved.name)
         self.hud.stat_speed.hide()
         self.hud.stat_peers.hide()
         self.hud.stat_prog.hide()
-        self.hud.btn_episodes.hide()
-        self.hud.btn_prev_ep.setEnabled(False)
-        self.hud.btn_next_ep.setEnabled(False)
+        self.hud.btn_episodes.setVisible(has_local_playlist)
+        self.hud.set_episode_count(len(self._episodes) if has_local_playlist else 0)
+        ep_idx = self._active_episode_index
+        self.hud.btn_prev_ep.setEnabled(has_local_playlist and ep_idx is not None and ep_idx > 0)
+        self.hud.btn_next_ep.setEnabled(has_local_playlist and ep_idx is not None and ep_idx + 1 < len(self._episodes))
         self.hud.timeline.set_downloaded_ranges([[0.0, 1.0]])
         self._pending_resume_sec = resume_sec if resume_sec > 0 else None
         self._resume_fallback_tried = False
         self._file_loaded_for_key = ""
         self._audio_wish_applied_key = ""
         self._sub_wish_applied_key = ""
+        self._sub_delay_sec = 0.0
         self._current_media_url = str(resolved)
         self.mpv.load_url(str(resolved), start_sec=resume_sec)
         if resume_sec > 0:
@@ -2118,9 +2337,52 @@ class MainWindow(QMainWindow):
             pass
         self._cancel_next_ep()
         self.mpv.set_pause(True)
+        _set_prevent_sleep(False)
         self._mode = "start"
         self.hud.hide()
         self.stack.setCurrentIndex(0)
+        self._refresh_history()
+        self._refresh_active_session_banner()
+
+    def _refresh_active_session_banner(self) -> None:
+        if self._mode != "start":
+            return
+        if self._source_kind == "torrent":
+            st = self.backend.torrent.get_status()
+            if st.get("state") not in ("idle", None):
+                self.lbl_active_title.setText(st.get("name") or "Активная раздача")
+                pct = int(round((st.get("file_progress") or 0) * 100))
+                spd = format_bytes(st.get("download_rate", 0))
+                peers = st.get("num_peers", 0)
+                self.lbl_active_meta.setText(f"Торрент  •  Загружено {pct}%  •  ↓ {spd}/с  •  Пиры: {peers}")
+                self.active_session_card.show()
+                return
+        elif self._source_kind == "local" and self._local_path is not None:
+            self.lbl_active_title.setText(self._local_path.name)
+            pos_t = format_time(self.mpv.position)
+            dur_t = format_time(self.mpv.duration)
+            self.lbl_active_meta.setText(f"Локальное видео  •  {pos_t} / {dur_t}")
+            self.active_session_card.show()
+            return
+        self.active_session_card.hide()
+
+    def _return_to_active_session(self) -> None:
+        if not self._source_kind:
+            return
+        self._enter_player_mode()
+        self.mpv.set_pause(False)
+
+    def _stop_active_session(self) -> None:
+        self._save_progress()
+        self.mpv.stop_playback()
+        if self._source_kind == "torrent":
+            try:
+                self.backend.call_async(self.backend.torrent.stop_active_torrent(), timeout=8.0)
+            except Exception:
+                pass
+        self._source_kind = ""
+        self._reset_playback_state()
+        self.active_session_card.hide()
         self._refresh_history()
 
     def _set_buffer_text(self, text: str) -> None:
@@ -2154,7 +2416,9 @@ class MainWindow(QMainWindow):
         for ep in self._episodes:
             pct = int(round((ep.get("progress") or 0) * 100))
             is_active = bool(ep.get("is_active"))
-            if is_active:
+            if self._source_kind == "local":
+                st_txt = "Сейчас" if is_active else "На диске"
+            elif is_active:
                 st_txt = f"Загружено {pct}%"
             elif ep.get("is_prefetching"):
                 st_txt = f"Предзагрузка {pct}%"
@@ -2162,16 +2426,48 @@ class MainWindow(QMainWindow):
                 st_txt = "Готово"
             else:
                 st_txt = "В очереди"
+            watch_txt = ""
+            if self._source_kind == "torrent" and self._info_hash:
+                ep_saved = self.backend.store.get_episode_progress(self._info_hash, int(ep["file_index"]))
+                if ep_saved:
+                    if ep_saved.get("completed"):
+                        watch_txt = "просмотрено"
+                    elif ep_saved.get("position_sec") and float(ep_saved["position_sec"]) >= 5.0:
+                        watch_txt = f"на {format_time(float(ep_saved['position_sec']))}"
+            elif self._source_kind == "local" and ep.get("path"):
+                l_saved = self.backend.store.get_progress(local_history_key(ep["path"]))
+                if l_saved:
+                    if l_saved.get("completed"):
+                        watch_txt = "просмотрено"
+                    elif l_saved.get("position_sec") and float(l_saved["position_sec"]) >= 5.0:
+                        watch_txt = f"на {format_time(float(l_saved['position_sec']))}"
             episodes_out.append(
                 {
                     "index": int(ep["index"]),
                     "name": str(ep["name"]),
                     "size_text": format_bytes(ep["size"]),
                     "status_text": st_txt,
+                    "watch_text": watch_txt,
                     "progress_pct": pct,
                     "is_active": is_active,
                 }
             )
+        chapters_out = [
+            {
+                "start": float(ch.get("start", 0.0)),
+                "end": float(ch.get("end", 0.0)),
+                "title": str(ch.get("title") or ""),
+            }
+            for ch in self._chapters
+        ]
+        audio_out = [
+            {"id": int(tr["id"]), "label": str(tr.get("label") or ""), "selected": bool(tr.get("selected"))}
+            for tr in self._audio_tracks
+        ]
+        subs_out = [
+            {"id": int(tr["id"]), "label": str(tr.get("label") or ""), "selected": bool(tr.get("selected"))}
+            for tr in self._sub_tracks
+        ]
         payload = {
             "title": self._osc_title,
             "source_kind": self._source_kind or "local",
@@ -2181,6 +2477,9 @@ class MainWindow(QMainWindow):
             "hw_text": self._osc_hw_text,
             "downloaded_ranges": self._osc_ranges,
             "episodes": episodes_out,
+            "chapters": chapters_out,
+            "audio_tracks": audio_out,
+            "sub_tracks": subs_out,
             "active_ep_index": -1 if self._active_episode_index is None else int(self._active_episode_index),
             "resume_text": self._osc_resume_text,
             "skip_label": self._osc_skip_label,
@@ -2223,6 +2522,23 @@ class MainWindow(QMainWindow):
             self._switch_episode_delta(1)
         elif action == "prev-ep":
             self._switch_episode_delta(-1)
+        elif action == "prev-chapter":
+            self.jump_chapter(-1)
+        elif action == "next-chapter":
+            self.jump_chapter(1)
+        elif action == "pick-sub":
+            self._pick_external_sub()
+        elif action == "context-menu":
+            self._show_video_context_menu()
+        elif action == "sub-delay-delta" and len(args) >= 3:
+            try:
+                self._nudge_sub_delay(float(args[2]))
+            except ValueError:
+                pass
+        elif action == "screenshot":
+            self._take_screenshot()
+        elif action == "media-info":
+            self._show_media_info()
         elif action == "select-ep" and len(args) >= 3:
             try:
                 self._select_episode(int(args[2]))
@@ -2268,12 +2584,7 @@ class MainWindow(QMainWindow):
                 self._sub_wish = describe_track(target_tr, self._sub_tracks) if target_tr else "no"
                 self._save_progress()
         elif action == "toggle-subs":
-            if any(t.get("selected") for t in self._sub_tracks):
-                self._choose_subs_off()
-                self._show_osd("Субтитры выключены")
-            elif self._sub_tracks:
-                self._choose_sub(self._sub_tracks[0])
-                self._show_osd(f"Субтитры: {self._sub_tracks[0]['label']}")
+            self._toggle_subtitles_smart()
         elif action == "osc-visible" and len(args) >= 3:
             if str(args[2]) == "0" and self._mode == "player":
                 self.video_surface.setCursor(Qt.CursorShape.BlankCursor)
@@ -2373,9 +2684,62 @@ class MainWindow(QMainWindow):
             else:
                 QMessageBox.warning(self, "Файл не найден", f"Видеофайл не найден:\n{lpath}")
 
+    def _on_history_context_menu(self, pos: QPoint) -> None:
+        item = self.history_list.itemAt(pos)
+        if item is None:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole) or {}
+        ih = str(data.get("info_hash") or "")
+        kind = data.get("_resolved_kind")
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #14161a; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.16); padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 4px; }"
+            "QMenu::item:selected { background: rgba(56,189,248,0.25); color: #ffffff; }"
+        )
+        act_open = menu.addAction("Открыть")
+        act_reveal = menu.addAction("Показать в Проводнике")
+        menu.addSeparator()
+        act_remove = menu.addAction("Удалить из истории")
+        act_remove_files = menu.addAction("Удалить из истории и с диска") if kind in ("magnet", "torrent_file") else None
+
+        chosen = menu.exec(self.history_list.mapToGlobal(pos))
+        if chosen is act_open:
+            self._on_history_clicked(item)
+        elif chosen is act_reveal:
+            target_p = None
+            if kind == "local" and data.get("magnet_or_source"):
+                target_p = Path(data["magnet_or_source"])
+            elif data.get("managed_path"):
+                target_p = Path(data["managed_path"])
+            elif data.get("_resolved_torrent_path"):
+                target_p = Path(data["_resolved_torrent_path"])
+            if target_p and target_p.exists():
+                _reveal_in_explorer(target_p)
+        elif chosen is act_remove and ih:
+            self.backend.store.remove_history_entry(ih)
+            self._refresh_history()
+        elif act_remove_files is not None and chosen is act_remove_files and ih:
+            if self._info_hash and self._info_hash == ih.lower():
+                self._stop_active_session()
+            removed = self.backend.store.remove_history_entry(ih) or data
+            managed_p = removed.get("managed_path")
+            if managed_p:
+                allowed = [
+                    self.backend.store.get_download_dir().resolve(),
+                    self.backend.store.default_download_dir.resolve(),
+                ]
+                delete_managed_path(Path(managed_p), allowed)
+            resume_file = self.backend.store.data_dir / "resume" / f"{ih.lower()}.fastresume"
+            resume_file.unlink(missing_ok=True)
+            self._refresh_history()
+
     # --- Опрос торрента ---
 
     def _poll_torrent_status(self) -> None:
+        if self._mode == "start":
+            self._refresh_active_session_banner()
+            return
         if self._mode != "player" or self._source_kind != "torrent":
             return
         st = self.backend.torrent.get_status()
@@ -2388,6 +2752,11 @@ class MainWindow(QMainWindow):
         self.hud.stat_speed.setText(self._osc_speed_text)
         self.hud.stat_peers.setText(self._osc_peers_text)
         self.hud.stat_prog.setText(self._osc_prog_text)
+
+        if self._is_buffering:
+            self._set_buffer_text(
+                f"Буферизация видео...  {self._osc_speed_text}  •  {self._osc_peers_text}"
+            )
 
         if not st.get("has_metadata"):
             self._set_buffer_text(
@@ -2456,6 +2825,7 @@ class MainWindow(QMainWindow):
                 if saved_dur > 0:
                     ratio = min(0.995, resume_sec / saved_dur)
                     self.backend.torrent.seek_to_ratio(int(f_idx), ratio)
+                    self.backend.torrent.set_pending_seek_time(int(f_idx), resume_sec)
 
             self._pending_resume_sec = resume_sec if resume_sec > 0 else None
             self._resume_fallback_tried = False
@@ -2486,10 +2856,29 @@ class MainWindow(QMainWindow):
         else:
             self._push_osc_state()
 
+    def _cleanup_old_temp_subs(self) -> None:
+        if not self._temp_subs_dir.is_dir():
+            return
+        cutoff = time.time() - 24 * 3600
+        try:
+            for entry in self._temp_subs_dir.iterdir():
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _on_subtitle_downloaded(self, expected_key: str, file_path: str, title: str) -> None:
+        if expected_key != self._source_key:
+            return
+        if isinstance(self._sub_wish, dict) and self._sub_wish_applied_key == expected_key:
+            self._sub_wish_applied_key = ""
+        self.mpv.add_subtitle(file_path, title=title, select=False)
+
     def _schedule_torrent_subtitles(self, info_hash: str, file_index: int) -> None:
         ep = self.backend.torrent.get_active_episode()
         if not ep or int(ep["file_index"]) != file_index:
             return
+        expected_key = f"{info_hash}:{file_index}"
         subs = list(ep.get("subtitles") or [])
         for sub in subs:
             sub_fi = int(sub["file_index"])
@@ -2498,13 +2887,13 @@ class MainWindow(QMainWindow):
                 continue
             self._attached_torrent_subs.add(key)
 
-            def _fetch_sub(fi: int = sub_fi, name: str = sub["name"]) -> None:
+            def _fetch_sub(fi: int = sub_fi, name: str = sub["name"], exp_key: str = expected_key) -> None:
                 try:
                     out = self.backend.call_async(
                         self.backend.torrent.materialize_subtitle_utf8(fi, self._temp_subs_dir),
                         timeout=60.0,
                     )
-                    self.mpv.add_subtitle(str(out), title=name, select=False)
+                    self.subtitleDownloaded.emit(exp_key, str(out), name)
                 except Exception as exc:
                     logger.debug("Не удалось подключить субтитры %s: %s", name, exc)
 
@@ -2621,8 +3010,15 @@ class MainWindow(QMainWindow):
     def _on_duration(self, dur: float) -> None:
         self.hud.timeline.set_duration(dur)
         self.hud.set_time_text(self.mpv.position, dur)
-        # Если в файле нет встроенных глав, фоново проверим AniSkip (1 раз на серию)
-        if dur > 60 and not self._chapters and self._source_key and self._source_key not in self._aniskip_queried_for:
+        # Если включён AniSkip и в файле нет встроенных глав, фоново проверим таймкоды (1 раз на серию)
+        aniskip_on = bool(self.backend.store.get_settings().get("aniskip_enabled", False))
+        if (
+            aniskip_on
+            and dur > 60
+            and not self._chapters
+            and self._source_key
+            and self._source_key not in self._aniskip_queried_for
+        ):
             self._aniskip_queried_for.add(self._source_key)
             fname = self.hud.lbl_title.text().split("•")[-1].strip()
             skey = self._source_key
@@ -2639,6 +3035,7 @@ class MainWindow(QMainWindow):
             self._chapters = chapters
             self.hud.timeline.set_chapters(chapters)
             self.hud.btn_chapters.show()
+            self._push_osc_state()
 
     def _show_osd(self, text: str) -> None:
         if self._mode != "player":
@@ -2653,6 +3050,7 @@ class MainWindow(QMainWindow):
     def _on_pause_changed(self, paused: bool) -> None:
         icon_name = "play" if paused else "pause"
         self.hud.btn_play.setIcon(svg_icon(icon_name, size=19, color="#e0f2fe", active_color="#ffffff"))
+        _set_prevent_sleep(self._mode == "player" and not paused)
         if paused:
             self.hud.set_controls_visible(True)
             self.mpv.set_sub_pos(90)
@@ -2660,8 +3058,14 @@ class MainWindow(QMainWindow):
             self.bump_hud_visibility()
 
     def _on_buffering(self, buffering: bool) -> None:
+        self._is_buffering = bool(buffering)
         if buffering:
-            self._set_buffer_text("Буферизация видео...")
+            if self._source_kind == "torrent" and self._osc_speed_text:
+                self._set_buffer_text(
+                    f"Буферизация видео...  {self._osc_speed_text}  •  {self._osc_peers_text}"
+                )
+            else:
+                self._set_buffer_text("Буферизация видео...")
         else:
             self._set_buffer_text("")
 
@@ -2693,6 +3097,12 @@ class MainWindow(QMainWindow):
         else:
             v_icon = "volume_high"
         self.hud.btn_mute.setIcon(svg_icon(v_icon, size=18, color="#e2e8f0", active_color="#ffffff"))
+        self._saved_volume = float(vol)
+        self._saved_muted = bool(muted)
+        state_pair = (int(round(vol)), bool(muted))
+        if self._last_saved_vol_state != state_pair:
+            self._last_saved_vol_state = state_pair
+            self.backend.store.update_settings(volume=float(vol), muted=bool(muted))
 
     def _apply_track_wishes(self) -> None:
         """Восстанавливает выбранные аудио/субтитры только после загрузки новой серии."""
@@ -2720,6 +3130,7 @@ class MainWindow(QMainWindow):
         self._sub_tracks = subs
         self.hud.set_button_active(self.hud.btn_subs, any(t.get("selected") for t in subs))
         self._apply_track_wishes()
+        self._push_osc_state()
 
     def _on_chapters_changed(self, chapters: list[dict[str, Any]]) -> None:
         self._chapters = chapters
@@ -2729,14 +3140,14 @@ class MainWindow(QMainWindow):
         else:
             self.hud.btn_chapters.hide()
             self.hud.btn_chapter_badge.hide()
+        self._push_osc_state()
 
     def _on_eof(self) -> None:
         self._pending_resume_sec = None
         self._episode_completed = True
         self._save_progress(force_completed=True)
-        if self._source_kind == "torrent" and self._active_episode_index is not None:
-            if self._active_episode_index + 1 < len(self._episodes):
-                self._start_next_ep_countdown()
+        if self._active_episode_index is not None and self._active_episode_index + 1 < len(self._episodes):
+            self._start_next_ep_countdown()
 
     def _on_mpv_error(self, msg: str) -> None:
         self._set_buffer_text(f"Ошибка: {msg}")
@@ -3014,8 +3425,144 @@ class MainWindow(QMainWindow):
             self._select_episode(int(idx))
         self.hud._close_drawer()
 
+    def _on_timeline_preview(self, target_sec: float) -> None:
+        now = time.monotonic()
+        if (now - self._last_preview_seek_ts) < 0.18:
+            return
+        if self._source_kind == "torrent" and not self.mpv._is_sec_cached(target_sec):
+            return
+        self._last_preview_seek_ts = now
+        self.mpv.seek(target_sec, preview=True)
+
+    def _toggle_subtitles_smart(self) -> None:
+        if any(t.get("selected") for t in self._sub_tracks):
+            self._choose_subs_off()
+            self._show_osd("Субтитры выключены")
+            return
+        if not self._sub_tracks:
+            self._show_osd("Субтитров нет")
+            return
+        chosen = None
+        if isinstance(self._sub_wish, dict):
+            chosen = match_track(self._sub_tracks, self._sub_wish)
+        if chosen is None:
+            for code in ("ru", "uk", "en"):
+                chosen = match_track(self._sub_tracks, {"lang": code, "forced": False})
+                if chosen is not None:
+                    break
+        if chosen is None:
+            chosen = self._sub_tracks[0]
+        self._choose_sub(chosen)
+        self._show_osd(f"Субтитры: {chosen['label']}")
+
+    def _nudge_sub_delay(self, delta: float) -> None:
+        self._sub_delay_sec = round(self._sub_delay_sec + delta, 2)
+        self.mpv.set_sub_delay(self._sub_delay_sec)
+        sign = "+" if self._sub_delay_sec > 0 else ""
+        self._show_osd(f"Сдвиг субтитров: {sign}{self._sub_delay_sec:.1f} с")
+
+    def _toggle_loudnorm(self) -> None:
+        nxt = not self.mpv.is_loudnorm_enabled()
+        self.mpv.set_loudnorm(nxt)
+        self._show_osd("Выравнивание громкости: вкл" if nxt else "Выравнивание громкости: выкл")
+
+    def _toggle_always_on_top(self) -> None:
+        self._always_on_top = not self._always_on_top
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._always_on_top)
+        self.show()
+        self._show_osd("Поверх всех окон: вкл" if self._always_on_top else "Поверх всех окон: выкл")
+
+    def _take_screenshot(self) -> None:
+        if self._mode != "player":
+            return
+        pics_dir = Path.home() / "Pictures" / "TorrentVideoP"
+        try:
+            pics_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pics_dir = self.backend.store.data_dir / "screenshots"
+            pics_dir.mkdir(parents=True, exist_ok=True)
+        out_path = pics_dir / f"tvp_{time.strftime('%Y%m%d_%H%M%S')}.png"
+        self.mpv.screenshot_to_file(str(out_path))
+        self._show_osd(f"Скриншот сохранён: {out_path.name}", )
+
+    def _show_media_info(self) -> None:
+        vcodec = self.mpv.get_property("video-codec") or "—"
+        vw = self.mpv.get_property("width") or 0
+        vh = self.mpv.get_property("height") or 0
+        fps = self.mpv.get_property("container-fps") or self.mpv.get_property("estimated-vf-fps") or 0
+        acodec = self.mpv.get_property("audio-codec-name") or "—"
+        hw = self.mpv.hwdec or "software"
+        lines = [
+            f"Видео: {vcodec} ({vw}×{vh}, {float(fps):.2f} fps)" if vw else f"Видео: {vcodec}",
+            f"Аудио: {acodec}   |   Декодер: {hw}",
+        ]
+        if self._source_kind == "torrent":
+            lines.append(f"Торрент: {self._osc_speed_text}   |   {self._osc_peers_text}   |   {self._osc_prog_text}")
+        QMessageBox.information(self, "Информация о медиа и потоке", "\n".join(lines))
+
+    def _show_video_context_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #14161a; color: #f2f4f8; border: 1px solid rgba(255,255,255,0.16); padding: 4px; }"
+            "QMenu::item { padding: 6px 18px 6px 12px; border-radius: 4px; }"
+            "QMenu::item:selected { background: rgba(56,189,248,0.25); color: #ffffff; }"
+            "QMenu::separator { height: 1px; background: rgba(255,255,255,0.10); margin: 4px 8px; }"
+        )
+        act_play = menu.addAction("Воспроизвести (Пробел)" if self.mpv.paused else "Пауза (Пробел)")
+        act_play.triggered.connect(self.mpv.toggle_pause)
+        menu.addSeparator()
+
+        m_audio = menu.addMenu("Аудиодорожки")
+        if not self._audio_tracks:
+            m_audio.addAction("Нет дорожек").setEnabled(False)
+        for tr in self._audio_tracks:
+            a = m_audio.addAction(tr["label"])
+            a.setCheckable(True)
+            a.setChecked(bool(tr.get("selected")))
+            a.triggered.connect(lambda _c=False, track=tr: self._choose_audio(track))
+
+        m_subs = menu.addMenu("Субтитры")
+        any_sub = any(tr.get("selected") for tr in self._sub_tracks)
+        a_off = m_subs.addAction("Выключены")
+        a_off.setCheckable(True)
+        a_off.setChecked(not any_sub)
+        a_off.triggered.connect(self._choose_subs_off)
+        for tr in self._sub_tracks:
+            a = m_subs.addAction(tr["label"])
+            a.setCheckable(True)
+            a.setChecked(bool(tr.get("selected")))
+            a.triggered.connect(lambda _c=False, track=tr: self._choose_sub(track))
+        m_subs.addSeparator()
+        m_subs.addAction("Загрузить файл субтитров…").triggered.connect(self._pick_external_sub)
+        m_subs.addAction("Сдвиг -0.1 с (Z)").triggered.connect(lambda: self._nudge_sub_delay(-0.1))
+        m_subs.addAction("Сдвиг +0.1 с (X)").triggered.connect(lambda: self._nudge_sub_delay(0.1))
+        m_subs.addAction("Сбросить сдвиг").triggered.connect(lambda: self._nudge_sub_delay(-self._sub_delay_sec))
+
+        m_speed = menu.addMenu("Скорость")
+        for spd in SPEED_LADDER:
+            a = m_speed.addAction(f"{spd:g}×")
+            a.setCheckable(True)
+            a.setChecked(abs(self.mpv.speed - spd) < 0.01)
+            a.triggered.connect(lambda _c=False, s=spd: (self.mpv.set_speed(s), self._show_osd(f"Скорость {s:g}×")))
+
+        menu.addSeparator()
+        a_norm = menu.addAction("Выравнивание громкости (ночной режим)")
+        a_norm.setCheckable(True)
+        a_norm.setChecked(self.mpv.is_loudnorm_enabled())
+        a_norm.triggered.connect(self._toggle_loudnorm)
+
+        a_top = menu.addAction("Поверх всех окон")
+        a_top.setCheckable(True)
+        a_top.setChecked(self._always_on_top)
+        a_top.triggered.connect(self._toggle_always_on_top)
+
+        menu.addSeparator()
+        menu.addAction("Сохранить кадр (S)").triggered.connect(self._take_screenshot)
+        menu.addAction("Информация о медиа и потоке (I)").triggered.connect(self._show_media_info)
+        menu.exec(QCursor.pos())
+
     def _switch_episode_delta(self, delta: int) -> None:
-        if self._source_kind != "torrent" or self._active_episode_index is None:
+        if self._active_episode_index is None or not self._episodes:
             return
         target = self._active_episode_index + delta
         if 0 <= target < len(self._episodes):
@@ -3027,6 +3574,12 @@ class MainWindow(QMainWindow):
         self._pending_resume_sec = None
         self._resume_fallback_tried = False
         self._hide_resume_banner()
+        if self._source_kind == "local":
+            if 0 <= ep_index < len(self._episodes):
+                ep_path = self._episodes[ep_index].get("path")
+                if ep_path and Path(ep_path).is_file():
+                    self.open_local_video(Path(ep_path), build_playlist=True)
+            return
         try:
             self.backend.torrent.select_episode(ep_index)
             self.hud.buffer_badge.setText("Переключение серии...")
@@ -3142,23 +3695,46 @@ class MainWindow(QMainWindow):
     # --- Drag & Drop и горячие клавиши ---
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
+        md = event.mimeData()
+        if md.hasUrls():
+            event.acceptProposedAction()
+            return
+        if md.hasText() and md.text().strip().lower().startswith(("magnet:", "http://", "https://")):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        urls = event.mimeData().urls()
-        if not urls:
-            return
-        path = urls[0].toLocalFile()
-        if path:
-            self.open_target(path)
+        md = event.mimeData()
+        if md.hasUrls():
+            for url in md.urls():
+                if url.scheme().lower() == "magnet":
+                    self.open_magnet(url.toString())
+                    return
+                local = url.toLocalFile()
+                if local:
+                    self.open_target(local)
+                    return
+        if md.hasText():
+            txt = md.text().strip()
+            if txt:
+                self.open_target(txt)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if self._mode != "player":
-            super().keyPressEvent(event)
-            return
         key = event.key()
         mods = event.modifiers()
+        if self._mode != "player":
+            if key == Qt.Key.Key_V and (mods & Qt.KeyboardModifier.ControlModifier):
+                if not self.start_magnet_input.hasFocus():
+                    self._paste_from_clipboard()
+                    return
+            super().keyPressEvent(event)
+            return
+
+        # На Windows поддерживаем русскую раскладку через nativeVirtualKey
+        if os.name == "nt" and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            vk = event.nativeVirtualKey()
+            if vk in _VK_TO_KEY:
+                key = _VK_TO_KEY[vk]
+
         if key in (Qt.Key.Key_Space, Qt.Key.Key_K):
             was_paused = self.mpv.paused
             self.mpv.toggle_pause()
@@ -3173,13 +3749,24 @@ class MainWindow(QMainWindow):
             self.seek_relative(15 if mods & Qt.KeyboardModifier.ShiftModifier else 5)
             if self._native_osc:
                 self.mpv.send_osc_command("show")
+        elif key == Qt.Key.Key_J:
+            self.seek_relative(-10)
+        elif key == Qt.Key.Key_L:
+            self.seek_relative(10)
+        elif Qt.Key.Key_0 <= key <= Qt.Key.Key_9 and not (mods & Qt.KeyboardModifier.ControlModifier):
+            digit = int(key - Qt.Key.Key_0)
+            if self.mpv.duration > 0:
+                self.seek_absolute(self.mpv.duration * (digit / 10.0), record_undo=True)
+                self._show_osd(f"{digit * 10}%")
         elif key == Qt.Key.Key_Up:
             self.nudge_volume(5)
         elif key == Qt.Key.Key_Down:
             self.nudge_volume(-5)
         elif key == Qt.Key.Key_M:
             self.mpv.set_mute(not self.mpv.muted)
-        elif key == Qt.Key.Key_F:
+        elif key in (Qt.Key.Key_F, Qt.Key.Key_F11) or (
+            key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and (mods & Qt.KeyboardModifier.AltModifier)
+        ):
             self.toggle_fullscreen()
         elif key == Qt.Key.Key_Escape:
             if self._native_osc:
@@ -3208,10 +3795,15 @@ class MainWindow(QMainWindow):
         elif key == Qt.Key.Key_Period:
             self.mpv.frame_step(1)
         elif key == Qt.Key.Key_C:
-            if any(t.get("selected") for t in self._sub_tracks):
-                self._choose_subs_off()
-            elif self._sub_tracks:
-                self._choose_sub(self._sub_tracks[0])
+            self._toggle_subtitles_smart()
+        elif key == Qt.Key.Key_Z and not (mods & Qt.KeyboardModifier.ControlModifier):
+            self._nudge_sub_delay(-0.1)
+        elif key == Qt.Key.Key_X:
+            self._nudge_sub_delay(0.1)
+        elif key == Qt.Key.Key_S:
+            self._take_screenshot()
+        elif key == Qt.Key.Key_I:
+            self._show_media_info()
         elif key == Qt.Key.Key_Backspace or (key == Qt.Key.Key_Z and mods & Qt.KeyboardModifier.ControlModifier):
             self.undo_seek()
         else:
@@ -3219,6 +3811,19 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._save_progress()
+        _set_prevent_sleep(False)
+        try:
+            is_max = bool(self.isMaximized())
+            geo = self.normalGeometry() if (is_max or self.isFullScreen()) else self.geometry()
+            self.backend.store.update_settings(
+                volume=self._saved_volume,
+                muted=self._saved_muted,
+                window_width=max(780, geo.width()),
+                window_height=max(480, geo.height()),
+                window_maximized=is_max,
+            )
+        except Exception:
+            pass
         self._poll_timer.stop()
         self._save_timer.stop()
         self.hud.hide()

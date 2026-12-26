@@ -55,9 +55,14 @@ def _find_free_port(preferred: int = 8765) -> int:
             return int(s.getsockname()[1])
 
 
-def _get_dir_size(path: Path) -> int:
+def _get_path_size(path: Path) -> int:
     if not path.exists():
         return 0
+    if path.is_file():
+        try:
+            return int(path.stat().st_size)
+        except OSError:
+            return 0
     total = 0
     for root, _, files in os.walk(path):
         for fname in files:
@@ -68,19 +73,119 @@ def _get_dir_size(path: Path) -> int:
     return total
 
 
-def _clear_dir_contents(path: Path) -> int:
-    freed = _get_dir_size(path)
-    if not path.exists():
-        path.mkdir(parents=True, exist_ok=True)
-        return 0
-    for entry in path.iterdir():
+def _is_strictly_inside(target: Path, parent: Path) -> bool:
+    try:
+        t_res = target.resolve()
+        p_res = parent.resolve()
+        return t_res != p_res and t_res.is_relative_to(p_res)
+    except (OSError, ValueError):
+        return False
+
+
+def _collect_fastresume_targets(resume_dir: Path | None) -> list[Path]:
+    """Извлекает корневые пути раздач из сохранённых .fastresume файлов."""
+    if resume_dir is None or not resume_dir.is_dir():
+        return []
+    import libtorrent as lt
+
+    targets: list[Path] = []
+    for p in resume_dir.glob("*.fastresume"):
         try:
-            if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                entry.unlink(missing_ok=True)
+            params = lt.read_resume_data(p.read_bytes())
+            save_path = Path(str(params.save_path)).resolve() if params.save_path else None
+            if not save_path:
+                continue
+            ti = params.ti
+            if ti is None:
+                continue
+            fs = ti.files()
+            if fs.num_files() <= 0:
+                continue
+            first_rel = fs.file_path(0).replace("\\", "/")
+            top = first_rel.split("/", 1)[0]
+            if top and top not in (".", ".."):
+                candidate = (save_path / top).resolve()
+                if _is_strictly_inside(candidate, save_path):
+                    targets.append(candidate)
+        except Exception:
+            continue
+    return targets
+
+
+def _collect_managed_cache_targets(store: StateStore, resume_dir: Path | None = None) -> list[Path]:
+    """Собирает только те файлы/папки, которые принадлежат самому TorrentVideoP."""
+    dl_dir = store.get_download_dir().resolve()
+    candidates: list[Path] = []
+    candidates.extend(store.get_managed_downloads())
+    candidates.extend(_collect_fastresume_targets(resume_dir))
+
+    # Служебные .parts-файлы libtorrent внутри текущей папки загрузок
+    if dl_dir.is_dir():
+        try:
+            for entry in dl_dir.iterdir():
+                if entry.is_file() and entry.name.lower().endswith(".parts"):
+                    candidates.append(entry.resolve())
+        except OSError:
+            pass
+
+    allowed_roots = [dl_dir, store.default_download_dir.resolve()]
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            res = cand.resolve()
         except OSError:
             continue
+        if res.name.lower().endswith(".parts") and _is_strictly_inside(res, dl_dir):
+            pass
+        elif not any(_is_strictly_inside(res, root) for root in allowed_roots):
+            continue
+        key = os.path.normcase(str(res))
+        if key not in seen:
+            seen.add(key)
+            unique.append(res)
+    return unique
+
+
+def get_managed_cache_size(store: StateStore, resume_dir: Path | None = None) -> int:
+    """Возвращает суммарный размер только управляемых кэш-файлов плеера."""
+    total = 0
+    for target in _collect_managed_cache_targets(store, resume_dir=resume_dir):
+        total += _get_path_size(target)
+    return total
+
+
+def delete_managed_path(target: Path, allowed_roots: list[Path]) -> int:
+    """Безопасно удаляет один управляемый файл или папку раздачи."""
+    try:
+        res = target.resolve()
+    except OSError:
+        return 0
+    if not res.exists():
+        return 0
+    if not any(_is_strictly_inside(res, root) for root in allowed_roots):
+        logger.warning("Пропущено небезопасное удаление вне папки загрузок: %s", res)
+        return 0
+    freed = _get_path_size(res)
+    try:
+        if res.is_dir():
+            shutil.rmtree(res, ignore_errors=True)
+        else:
+            res.unlink(missing_ok=True)
+    except OSError:
+        return 0
+    return freed
+
+
+def clear_managed_cache(store: StateStore, tm: TorrentManager) -> int:
+    """Удаляет только кэш раздач плеера, не затрагивая посторонние файлы пользователя."""
+    targets = _collect_managed_cache_targets(store, resume_dir=tm.resume_dir)
+    allowed_roots = [store.get_download_dir().resolve(), store.default_download_dir.resolve()]
+    freed = 0
+    for target in targets:
+        freed += delete_managed_path(target, allowed_roots)
+    store.clear_managed_downloads()
+    tm.clear_resume_data()
     return freed
 
 
@@ -115,7 +220,11 @@ def create_app(
     download_dir: Path | None = None,
 ) -> web.Application:
     store = StateStore(PROJECT_ROOT, data_dir=data_dir, download_dir=download_dir)
-    tm = TorrentManager(store.get_download_dir(), resume_dir=store.data_dir / "resume")
+    tm = TorrentManager(
+        store.get_download_dir(),
+        resume_dir=store.data_dir / "resume",
+        on_download_path=lambda ih, p: store.register_managed_download(p, info_hash=ih),
+    )
     tm.set_seeding_enabled(bool(store.get_settings().get("seeding_enabled", False)))
 
     app = web.Application(client_max_size=64 * 1024 * 1024)
@@ -128,8 +237,7 @@ def create_app(
     async def on_cleanup(_: web.Application) -> None:
         await tm.stop()
         if store.get_settings().get("cleanup_on_exit"):
-            _clear_dir_contents(store.get_download_dir())
-            tm.clear_resume_data()
+            clear_managed_cache(store, tm)
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
@@ -282,8 +390,7 @@ class EmbeddedBackendServer:
 
         async def _do_clear() -> int:
             await tm.stop()
-            freed = _clear_dir_contents(store.get_download_dir())
-            tm.clear_resume_data()
+            freed = clear_managed_cache(store, tm)
             await tm.start()
             return freed
 
