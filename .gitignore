@@ -1,0 +1,10 @@
+build/
+dist/
+vendor/
+data/
+downloads/
+__pycache__/
+*.py[cod]
+.venv/
+*.log
+*.tmp

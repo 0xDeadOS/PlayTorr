@@ -1,0 +1,445 @@
+"""Проверки нативного приложения TorrentVideoP (.exe), smart_features, HEAD и Next-Episode Prefetch."""
+
+from __future__ import annotations
+
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import libtorrent as lt
+import requests
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app import EmbeddedBackendServer
+from backend.smart_features import (
+    UndoSeekStack,
+    describe_track,
+    match_track,
+    skip_kind,
+    step_speed,
+)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_smart_features() -> None:
+    print("[1/4] Проверка smart_features (главы, подбор дорожек, скорости, UndoSeek)...")
+    assert skip_kind("01. Opening") == "intro"
+    assert skip_kind("Opening Theme") == "intro"
+    assert skip_kind("Заставка") == "intro"
+    assert skip_kind("Ending") == "credits"
+    assert skip_kind("Эндинг") == "credits"
+    assert skip_kind("Previously on Lost...") == "recap"
+    assert skip_kind("Ending the war for good") is None, "Не должно быть ложного срабатывания по подстроке!"
+    assert skip_kind("Субтитры") is None, "Слово 'Субтитры' не должно совпадать с 'титры'!"
+    assert skip_kind("(unnamed)") is None
+    assert skip_kind(None) is None
+
+    ep1_audio = [
+        {"id": 1, "lang": "jpn", "title": "Original", "codec": "flac", "forced": False},
+        {"id": 2, "lang": "rus", "title": "Movie Dubbing", "codec": "eac3", "forced": False},
+    ]
+    wish = describe_track(ep1_audio[1], ep1_audio)
+    ep2_audio = [
+        {"id": 1, "lang": "eng", "title": "English", "codec": "eac3", "forced": False},
+        {"id": 2, "lang": "jpn", "title": "Original", "codec": "flac", "forced": False},
+        {"id": 3, "lang": "ru", "title": "Movie Dubbing", "codec": "eac3", "forced": False},
+        {"id": 4, "lang": "rus", "title": "Forced Signs", "codec": "eac3", "forced": True},
+    ]
+    matched = match_track(ep2_audio, wish)
+    assert matched is not None and matched["id"] == 3, f"Неверный подбор дорожки: {matched}"
+
+    # forced=True не должен побеждать forced=False
+    wish_forced = {"lang": "rus", "title": None, "codec": None, "forced": True, "index": 0}
+    matched_f = match_track(ep2_audio, wish_forced)
+    assert matched_f is not None and matched_f["id"] == 4, f"Неверный подбор forced-дорожки: {matched_f}"
+
+    assert step_speed(1.0, 1) == 1.25
+    assert step_speed(1.0, -1) == 0.75
+    assert step_speed(4.0, 1) == 4.0
+
+    undo = UndoSeekStack()
+    undo.push("src1", 12.0)
+    undo.push("src1", 120.0)
+    assert undo.pop("src1") == 120.0
+    assert undo.pop("src1") == 12.0
+    assert undo.pop("src1") is None
+    print("      OK")
+
+
+def test_ui_geometry_and_icons() -> None:
+    print("[2/5] Проверка векторных SVG-иконок и геометрии OverlayHUD (без выхода за окно)...")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from desktop.icons import ICONS, svg_pixmap
+    from desktop.ui_main import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+
+    # Все SVG-иконки должны рендериться с непрозрачными пикселями
+    for name in ICONS:
+        pix = svg_pixmap(name, size=20, color="#eef2f7")
+        assert not pix.isNull(), f"SVG-иконка '{name}' пустая"
+        img = pix.toImage()
+        has_ink = any(
+            img.pixelColor(x, y).alpha() > 0
+            for x in range(0, img.width(), 2)
+            for y in range(0, img.height(), 2)
+        )
+        assert has_ink, f"SVG-иконка '{name}' полностью прозрачная"
+
+    work_dir = Path(tempfile.mkdtemp(prefix="tvp_ui_"))
+    backend = EmbeddedBackendServer(port=0, data_dir=work_dir / "data", download_dir=work_dir / "dl")
+    backend.start()
+    try:
+        win = MainWindow(backend)
+        win._mpv_started = True  # не запускаем mpv.exe в headless проверке вёрстки
+        win.resize(820, 500)
+        win.show()
+        win._enter_player_mode()
+        long_title = (
+            "Harry.Potter.and.the.Philosophers.Stone.S01.AMZN.SDR.WEB-DL.2160p.by.AKTEP  •  "
+            "Harry.Potter.and.the.Philosophers.Stone.S01E01.The.Boy.Who.Lived.AMZN.SDR.WEB-DL.2160p.by.AKTEP.mkv"
+        )
+        win.hud.lbl_title.setText(long_title)
+        win._episodes = [
+            {"index": 0, "file_index": 0, "name": long_title, "size": 7760000000, "progress": 0.12, "is_active": True},
+            {"index": 1, "file_index": 1, "name": "Harry.Potter.S01E02.The.Sorting.Hat.2160p.mkv", "size": 7900000000, "progress": 0.0, "is_active": False},
+        ]
+        win.hud.set_episode_count(2)
+        win._toggle_drawer()
+        win._sync_hud_geometry()
+        app.processEvents()
+
+        assert win.hud.width() == win.video_surface.width(), (
+            f"OverlayHUD шире окна! hud={win.hud.width()} video={win.video_surface.width()}"
+        )
+        assert win.hud.height() == win.video_surface.height(), (
+            f"OverlayHUD выше окна! hud={win.hud.height()} video={win.video_surface.height()}"
+        )
+        assert win.hud.episodes_list.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+        # Проверяем toggle-поповер (повторный клик по кнопке закрывает меню)
+        win._toggle_popover("speed")
+        app.processEvents()
+        assert win.hud.popover_frame.isVisible(), "Поповер скорости должен открываться"
+        win._toggle_popover("speed")
+        app.processEvents()
+        assert not win.hud.popover_frame.isVisible(), "Повторный клик должен закрывать поповер скорости"
+
+        # Проверяем отсутствие эмодзи на всех кнопках HUD и главного окна
+        emoji_chars = set("⏮⏸⏭🔊🔉🔇⚙⛶⏩✕←▶")
+        for btn in win.hud.findChildren(QPushButton) + win.findChildren(QPushButton):
+            txt = btn.text()
+            bad = [ch for ch in txt if ch in emoji_chars]
+            assert not bad, f"Найдены эмодзи {bad} в кнопке '{txt}'"
+
+        win.hud.hide()
+        win.close()
+        app.processEvents()
+        print(f"      OK: {len(ICONS)} SVG-иконок, HUD ровно {win.video_surface.width()}x{win.video_surface.height()}, эмодзи нет")
+    finally:
+        backend.shutdown()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def test_head_and_prefetch() -> None:
+    print("[3/5] Проверка HEAD /api/raw и Next-Episode Prefetch после 100% 1-й серии...")
+    work_dir = Path(tempfile.mkdtemp(prefix="tvp_prefetch_"))
+    seeder: lt.session | None = None
+    backend: EmbeddedBackendServer | None = None
+    try:
+        src = work_dir / "src" / "TwoEps"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "Show.S01E01.mkv").write_bytes(b"1" * (65536 * 6))
+        (src / "Show.S01E02.mkv").write_bytes(b"2" * (65536 * 6))
+
+        fs = lt.file_storage()
+        lt.add_files(fs, str(src))
+        t = lt.create_torrent(fs, piece_size=65536)
+        lt.set_piece_hashes(t, str(src.parent))
+        raw_torrent = lt.bencode(t.generate())
+        ti = lt.torrent_info(lt.bdecode(raw_torrent))
+
+        seed_port = _free_port()
+        seeder = lt.session({"listen_interfaces": f"127.0.0.1:{seed_port}", "enable_dht": False, "enable_lsd": False})
+        sp = lt.add_torrent_params()
+        sp.ti = ti
+        sp.save_path = str(src.parent)
+        sh = seeder.add_torrent(sp)
+        while not sh.status().is_seeding:
+            time.sleep(0.05)
+
+        backend = EmbeddedBackendServer(port=0, data_dir=work_dir / "data", download_dir=work_dir / "dl")
+        backend.start()
+
+        st = backend.call_async(
+            backend.torrent.add_torrent_bytes(raw_torrent, source_name="two.torrent", extra_peers=[("127.0.0.1", seed_port)])
+        )
+        ih = st["info_hash"]
+        url = backend.raw_stream_url(ih, 0, "Show.S01E01.mkv")
+
+        # Проверка HEAD
+        hr = requests.head(url, timeout=5)
+        assert hr.status_code == 200, f"HEAD status={hr.status_code}"
+        assert hr.headers.get("Accept-Ranges") == "bytes"
+        assert "matroska" in hr.headers.get("Content-Type", "")
+
+        # Ждём 100% 1-й серии и автоматического старта предзагрузки 2-й серии
+        prefetched = False
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            cur = backend.torrent.get_status()
+            eps = cur["episodes"]
+            if eps[0]["progress"] >= 1.0 and (eps[1]["progress"] > 0 or eps[1].get("is_prefetching")):
+                prefetched = True
+                break
+            time.sleep(0.15)
+        assert prefetched, f"Предзагрузка 2-й серии не запустилась: {backend.torrent.get_status()['episodes']}"
+        print("      OK: HEAD=200 (matroska), Next-Episode Prefetch активен")
+    finally:
+        if backend is not None:
+            backend.shutdown()
+        if seeder is not None:
+            del seeder
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def test_auto_resume_and_history() -> None:
+    print("[4/6] Проверка авто-возобновления, раздельного прогресса серий, копий .torrent и локальных файлов...")
+    import json
+    from PySide6.QtWidgets import QApplication
+    from backend.state_store import (
+        StateStore,
+        compute_resume_position,
+        is_position_completed,
+        local_history_key,
+    )
+    from backend.torrent_manager import (
+        extract_info_hash_from_magnet,
+        extract_info_hash_from_torrent_bytes,
+    )
+    from desktop.ui_main import MainWindow
+
+    # 1. Граничные условия compute_resume_position / is_position_completed
+    assert compute_resume_position(None, 3600.0) == 0.0
+    assert compute_resume_position(3.5, 3600.0) == 0.0
+    assert compute_resume_position(442.15, 3689.54) == 442.15
+    assert compute_resume_position(3675.0, 3689.54) == 0.0
+    assert compute_resume_position(3560.0, 3689.54) == 0.0  # > 96%
+    assert compute_resume_position(442.15, 3689.54, completed=True) == 0.0
+    assert is_position_completed(3675.0, 3689.54) is True
+    assert is_position_completed(442.15, 3689.54) is False
+
+    # 2. Обратная совместимость со старым state.json (без episodes и magnet_or_source)
+    work_dir = Path(tempfile.mkdtemp(prefix="tvp_resume_"))
+    try:
+        data_dir = work_dir / "data"
+        dl_dir = work_dir / "dl"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        old_ih = "8eeaa5a664b6b328a72a5f5e46c84fe3b758abeb"
+        old_state = {
+            "settings": {"download_dir": str(dl_dir), "cleanup_on_exit": False, "seeding_enabled": False},
+            "history": {
+                old_ih: {
+                    "info_hash": old_ih,
+                    "name": "Harry.Potter.S01",
+                    "episode_file_index": 0,
+                    "episode_name": "E01.mkv",
+                    "position_sec": 442.15,
+                    "duration_sec": 3689.54,
+                    "updated_at": 1798238882.0,
+                }
+            },
+        }
+        (data_dir / "state.json").write_text(json.dumps(old_state), encoding="utf-8")
+
+        store = StateStore(work_dir, data_dir=data_dir, download_dir=dl_dir)
+        assert store.get_resume_position(old_ih, 0) == 442.15
+        assert store.get_resume_position(old_ih, 1) == 0.0
+
+        # Сохранение прогресса 2-й серии не должно затирать 1-ю
+        store.update_progress(old_ih, "Harry.Potter.S01", episode_file_index=1, episode_name="E02.mkv", position_sec=120.5, duration_sec=3600.0)
+        assert store.get_resume_position(old_ih, 0) == 442.15
+        assert store.get_resume_position(old_ih, 1) == 120.5
+        assert store.get_progress(old_ih)["episode_file_index"] == 1
+
+        # Парсинг info_hash из magnet
+        assert extract_info_hash_from_magnet(f"magnet:?xt=urn:btih:{old_ih.upper()}&dn=Test") == old_ih
+
+        # Реальный .torrent с 2 сериями
+        src = work_dir / "src" / "Series"
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "S01E01.mkv").write_bytes(b"a" * (65536 * 2))
+        (src / "S01E02.mkv").write_bytes(b"b" * (65536 * 2))
+        fs = lt.file_storage()
+        lt.add_files(fs, str(src))
+        t = lt.create_torrent(fs, piece_size=65536)
+        lt.set_piece_hashes(t, str(src.parent))
+        raw_torrent = lt.bencode(t.generate())
+        t_path = work_dir / "series.torrent"
+        t_path.write_bytes(raw_torrent)
+        real_ih = extract_info_hash_from_torrent_bytes(raw_torrent)
+        assert real_ih is not None
+
+        # Локальный видеофайл + проверка MainWindow
+        local_video = work_dir / "Movie.mkv"
+        local_video.write_bytes(b"v" * 1024)
+        lkey1 = local_history_key(local_video)
+        lkey2 = local_history_key(str(local_video).upper())
+        assert lkey1 == lkey2, "Ключ локального файла не должен зависеть от регистра на Windows"
+
+        app = QApplication.instance() or QApplication([])
+        backend = EmbeddedBackendServer(port=0, data_dir=data_dir, download_dir=dl_dir)
+        backend.start()
+        try:
+            win = MainWindow(backend)
+            win._mpv_started = True
+            loaded_calls: list[tuple[str, float]] = []
+            seek_calls: list[float] = []
+            win.mpv.load_url = lambda url, start_sec=0.0: loaded_calls.append((url, start_sec))
+            win.mpv.seek = lambda sec, preview=False: seek_calls.append(sec)
+
+            # Предзаписываем прогресс 2-й серии (file_index=1)
+            backend.store.update_progress(
+                real_ih,
+                "Series",
+                episode_file_index=1,
+                episode_name="S01E02.mkv",
+                position_sec=333.25,
+                duration_sec=1200.0,
+            )
+
+            win.open_torrent_file(t_path)
+            win._poll_torrent_status()
+            app.processEvents()
+
+            assert win._active_file_index == 1, f"Должна открыться сохранённая серия 1, а не {win._active_file_index}"
+            assert loaded_calls and abs(loaded_calls[-1][1] - 333.25) < 0.01, f"Неверный start_sec: {loaded_calls}"
+            assert win._pending_resume_sec == 333.25
+            assert not win.hud.resume_frame.isHidden(), "Должна показаться плашка авто-возобновления"
+            assert "05:33" in win.hud.lbl_resume.text()
+            assert win.hud.btn_resume.text() == "Начать сначала"
+
+            # Нельзя затирать прогресс, пока автоперемотка ещё не приземлилась
+            win.mpv.position = 0.0
+            win._save_progress()
+            assert backend.store.get_resume_position(real_ih, 1) == 333.25
+
+            # Клик «Начать сначала» сбрасывает на 0.0
+            win._on_restart_clicked()
+            assert seek_calls and seek_calls[-1] == 0.0
+            assert backend.store.get_resume_position(real_ih, 1) == 0.0
+
+            # Проверяем копию .torrent и запись в списке «Недавние просмотры»
+            saved_entry = backend.store.get_progress(real_ih)
+            assert saved_entry is not None and saved_entry.get("source_kind") == "torrent_file"
+            assert backend.store.resolve_torrent_copy(saved_entry) is not None
+
+            # Открываем локальное видео с сохранённой позицией
+            backend.store.update_progress(
+                lkey1,
+                local_video.name,
+                position_sec=95.0,
+                duration_sec=600.0,
+                magnet_or_source=str(local_video.resolve()),
+                source_kind="local",
+            )
+            win.open_local_video(local_video)
+            assert abs(loaded_calls[-1][1] - 95.0) < 0.01
+            assert "01:35" in win.hud.lbl_resume.text()
+
+            # История должна содержать и .torrent, и локальное видео
+            win._refresh_history()
+            labels = [win.history_list.item(i).text() for i in range(win.history_list.count())]
+            assert any("Series" in lb for lb in labels), f"Нет .torrent в истории: {labels}"
+            assert any("Movie.mkv" in lb for lb in labels), f"Нет локального файла в истории: {labels}"
+
+            # Проверка авто-перемотки и отсутствия утечки start в реальном mpv.exe
+            if shutil.which("ffmpeg"):
+                sample_mp4 = work_dir / "sample.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc=duration=10:size=320x240:rate=24",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24",
+                        str(sample_mp4),
+                    ],
+                    check=True,
+                )
+                from desktop.mpv_controller import MpvController
+                real_mpv = MpvController()
+                try:
+                    real_mpv.start(int(win.video_surface.winId()))
+                    real_mpv.load_url(str(sample_mp4), start_sec=5.0)
+                    deadline = time.monotonic() + 8.0
+                    pos_resumed = 0.0
+                    while time.monotonic() < deadline:
+                        app.processEvents()
+                        if real_mpv.position >= 4.0:
+                            pos_resumed = real_mpv.position
+                            break
+                        time.sleep(0.05)
+                    assert pos_resumed >= 4.0, f"mpv не стартовал с 5.0с (pos={pos_resumed})"
+
+                    real_mpv.load_url(str(sample_mp4), start_sec=0.0)
+                    # Ждём сброса file-loaded и нового кадра с начала файла
+                    time.sleep(0.5)
+                    pos_fresh = float(real_mpv.get_property("time-pos") or 0.0)
+                    assert pos_fresh < 2.5, f"Опция start утекла на следующий файл! pos={pos_fresh}"
+                finally:
+                    real_mpv.stop()
+
+            win.hud.hide()
+            win.close()
+            app.processEvents()
+        finally:
+            backend.shutdown()
+        print("      OK: авто-возобновление, раздельная история серий, .torrent-копии, локальные файлы и mpv start проверены")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def test_exe_self_test() -> None:
+    exe_path = PROJECT_ROOT / "dist" / "TorrentVideoP" / "TorrentVideoP.exe"
+    if not exe_path.is_file():
+        print("[5/6] Пропуск теста .exe (ещё не собран)")
+        return
+    print(f"[5/6] Запуск {exe_path} --self-test ...")
+    tmp = Path(tempfile.mkdtemp(prefix="tvp_selftest_"))
+    try:
+        proc = subprocess.run(
+            [str(exe_path), "--self-test", "--data-dir", str(tmp / "data"), "--download-dir", str(tmp / "dl")],
+            timeout=30,
+        )
+        txt_path = tmp / "data" / "self_test.txt"
+        result_text = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else "NO REPORT"
+        assert proc.returncode == 0 and "SELF_TEST_OK" in result_text, f"rc={proc.returncode} report={result_text}"
+        print(f"      OK: {result_text}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main() -> int:
+    test_smart_features()
+    test_ui_geometry_and_icons()
+    test_head_and_prefetch()
+    test_auto_resume_and_history()
+    test_exe_self_test()
+    print("[6/6] === ВСЕ DESKTOP-ПРОВЕРКИ УСПЕШНО ПРОЙДЕНЫ ===")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

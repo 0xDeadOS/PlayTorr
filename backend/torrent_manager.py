@@ -1,0 +1,1114 @@
+"""Менеджер последовательного торрент-стриминга на базе libtorrent."""
+
+from __future__ import annotations
+
+import asyncio
+import bisect
+import logging
+import re
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, AsyncIterator
+from urllib.parse import parse_qs, urlparse
+
+import libtorrent as lt
+
+from backend.mkv_index import element_header_size, parse_cues, parse_segment_head
+
+logger = logging.getLogger("torrentvideop.torrent")
+
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".flv"}
+SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt"}
+EPISODE_PATTERN = re.compile(r"(?:s(\d+)[ ._-]*e(\d+)|(?:ep|episode|серия)[ ._-]*(\d+))", re.IGNORECASE)
+NATURAL_SPLIT_RE = re.compile(r"(\d+)")
+
+DHT_ROUTERS = [
+    ("router.bittorrent.com", 6881),
+    ("dht.transmissionbt.com", 6881),
+    ("router.utorrent.com", 6881),
+    ("dht.aelitis.com", 6881),
+]
+
+PIECE_CACHE_SIZE = 24
+
+
+def _natural_key(text: str) -> list[Any]:
+    parts = NATURAL_SPLIT_RE.split(text.lower())
+    return [int(p) if p.isdigit() else p for p in parts]
+
+
+def _extract_info_hash(handle: lt.torrent_handle) -> str:
+    try:
+        ih = handle.info_hash()
+        return str(ih).lower()
+    except Exception:
+        status = handle.status()
+        return str(status.info_hash).lower()
+
+
+def extract_info_hash_from_magnet(magnet_uri: str) -> str | None:
+    """Извлекает info_hash из magnet-ссылки без запуска загрузки."""
+    try:
+        params = lt.parse_magnet_uri((magnet_uri or "").strip())
+        ih = str(params.info_hash).strip().lower()
+        if ih and ih != "0" * len(ih):
+            return ih
+    except Exception:
+        pass
+    return None
+
+
+def extract_info_hash_from_torrent_bytes(raw_bytes: bytes) -> str | None:
+    """Извлекает info_hash из содержимого .torrent-файла."""
+    if not raw_bytes:
+        return None
+    try:
+        decoded = lt.bdecode(raw_bytes)
+        if not decoded:
+            return None
+        ti = lt.torrent_info(decoded)
+        ih = str(ti.info_hash()).strip().lower()
+        return ih or None
+    except Exception:
+        return None
+
+
+def _parse_magnet_peers(magnet_uri: str) -> list[tuple[str, int]]:
+    """Извлекает необязательные локальные пиры x.pe из magnet-ссылки."""
+    peers: list[tuple[str, int]] = []
+    try:
+        parsed = urlparse(magnet_uri)
+        params = parse_qs(parsed.query)
+        for value in params.get("x.pe", []):
+            if ":" in value:
+                host, port_str = value.rsplit(":", 1)
+                host = host.strip("[]")
+                try:
+                    peers.append((host, int(port_str)))
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    return peers
+
+
+class TorrentManager:
+    """Управляет одной активной раздачей с последовательной загрузкой по сериям."""
+
+    def __init__(self, download_dir: Path) -> None:
+        self.download_dir = Path(download_dir).resolve()
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+
+        settings = {
+            "listen_interfaces": "0.0.0.0:6881,[::]:6881",
+            "listen_system_port_fallback": True,
+            "enable_dht": True,
+            "enable_lsd": True,
+            "enable_upnp": True,
+            "enable_natpmp": True,
+            "prioritize_partial_pieces": True,
+            "initial_picker_threshold": 0,
+            "alert_mask": (
+                lt.alert.category_t.status_notification
+                | lt.alert.category_t.error_notification
+                | lt.alert.category_t.storage_notification
+            ),
+        }
+        self._session = lt.session(settings)
+        for host, port in DHT_ROUTERS:
+            try:
+                self._session.add_dht_router(host, port)
+            except Exception:
+                pass
+
+        self._handle: lt.torrent_handle | None = None
+        self._info_hash: str | None = None
+        self._torrent_info: lt.torrent_info | None = None
+        self._source_label: str = ""
+        self._save_path: Path = self.download_dir
+        self._error_message: str | None = None
+
+        self._episodes: list[dict[str, Any]] = []
+        self._subtitle_files: list[dict[str, Any]] = []
+        self._active_episode_index: int | None = None
+        self._active_file_index: int | None = None
+        self._active_first_piece: int = 0
+        self._active_last_piece: int = 0
+        self._head_end_piece: int = 0
+        self._tail_start_piece: int = 0
+        self._cursor_piece: int = 0
+        self._open_pieces: dict[int, int] = {}
+        self._deadline_pieces: set[int] = set()
+        self._preferred_file_index: int | None = None
+        self._last_window_update: float = 0.0
+        self._seeding_enabled: bool = False
+        self._upload_limited: bool = False
+        self._prefetch_active_episode_index: int | None = None
+        self._metadata_ready_event = asyncio.Event()
+        self._metadata_processed: bool = False
+
+        # Ожидающие чтения кусков: (info_hash, piece_index) -> list[Future]
+        self._pending_reads: dict[tuple[str, int], list[asyncio.Future[bytes]]] = {}
+        # LRU-кэш прочитанных кусков в RAM для мгновенных повторных запросов ffprobe/ffmpeg
+        self._piece_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        # Индекс «время -> байт» из Cues MKV: file_index -> (времена, офсеты)
+        self._time_index: dict[int, tuple[list[float], list[int]]] = {}
+        self._time_index_busy: set[int] = set()
+
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._running = False
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._tasks = [
+            asyncio.create_task(self._alert_loop(), name="lt_alert_loop"),
+            asyncio.create_task(self._maintenance_loop(), name="lt_maintenance_loop"),
+        ]
+
+    async def stop(self) -> None:
+        self._running = False
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._tasks.clear()
+        self._cancel_pending_reads("Сессия остановлена")
+        if self._handle and self._handle.is_valid():
+            try:
+                self._session.remove_torrent(self._handle)
+            except Exception:
+                pass
+        self._handle = None
+
+    def set_download_dir(self, new_dir: Path) -> None:
+        self.download_dir = Path(new_dir).resolve()
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+
+    def set_seeding_enabled(self, enabled: bool) -> None:
+        self._seeding_enabled = bool(enabled)
+        try:
+            if self._seeding_enabled:
+                self._session.apply_settings({"upload_rate_limit": 0})
+                self._upload_limited = False
+            elif not self._open_pieces:
+                self._session.apply_settings({"upload_rate_limit": 1024})
+                self._upload_limited = True
+        except Exception:
+            pass
+
+    def _sync_upload_limit(self, has_active_downloads: bool) -> None:
+        try:
+            if self._seeding_enabled or has_active_downloads:
+                if self._upload_limited:
+                    self._session.apply_settings({"upload_rate_limit": 0})
+                    self._upload_limited = False
+            else:
+                if not self._upload_limited:
+                    self._session.apply_settings({"upload_rate_limit": 1024})
+                    self._upload_limited = True
+        except Exception:
+            pass
+
+    def _cancel_pending_reads(self, reason: str) -> None:
+        for futures in self._pending_reads.values():
+            for fut in futures:
+                if not fut.done():
+                    fut.set_exception(RuntimeError(reason))
+        self._pending_reads.clear()
+
+    def _cache_put(self, info_hash: str, piece: int, data: bytes) -> None:
+        key = (info_hash, piece)
+        self._piece_cache[key] = data
+        self._piece_cache.move_to_end(key)
+        while len(self._piece_cache) > PIECE_CACHE_SIZE:
+            self._piece_cache.popitem(last=False)
+
+    def _cache_get(self, info_hash: str, piece: int) -> bytes | None:
+        key = (info_hash, piece)
+        data = self._piece_cache.get(key)
+        if data is not None:
+            self._piece_cache.move_to_end(key)
+        return data
+
+    async def _alert_loop(self) -> None:
+        while self._running:
+            try:
+                alerts = self._session.pop_alerts()
+                for alert in alerts:
+                    if isinstance(alert, lt.read_piece_alert):
+                        ih = _extract_info_hash(alert.handle)
+                        key = (ih, int(alert.piece))
+                        futures = self._pending_reads.pop(key, [])
+                        if alert.error.value() != 0:
+                            err = RuntimeError(f"Ошибка чтения куска {alert.piece}: {alert.error.message()}")
+                            for fut in futures:
+                                if not fut.done():
+                                    fut.set_exception(err)
+                        else:
+                            data = bytes(alert.buffer)
+                            self._cache_put(ih, int(alert.piece), data)
+                            for fut in futures:
+                                if not fut.done():
+                                    fut.set_result(data)
+                    elif isinstance(alert, lt.metadata_received_alert):
+                        if self._handle and alert.handle == self._handle and not self._metadata_processed:
+                            await self._on_metadata_ready(preferred_file_index=self._preferred_file_index)
+                    elif isinstance(alert, lt.torrent_error_alert):
+                        if self._handle and alert.handle == self._handle:
+                            self._error_message = alert.error.message()
+                            logger.warning("Ошибка торрента: %s", self._error_message)
+            except Exception as exc:
+                logger.debug("Исключение в _alert_loop: %s", exc)
+            await asyncio.sleep(0.05)
+
+    async def _maintenance_loop(self) -> None:
+        while self._running:
+            try:
+                if self._handle and self._handle.is_valid():
+                    status = self._handle.status()
+                    if status.has_metadata and not self._metadata_processed:
+                        await self._on_metadata_ready(preferred_file_index=self._preferred_file_index)
+                    elif self._metadata_processed and self._active_file_index is not None:
+                        # Регулярно подвигаем скользящее окно вперёд от текущего курсора
+                        self._apply_sliding_window(self._cursor_piece, force_clear=False)
+            except Exception as exc:
+                logger.debug("Исключение в _maintenance_loop: %s", exc)
+            await asyncio.sleep(0.25)
+
+    def _clear_active_torrent(self) -> None:
+        self._cancel_pending_reads("Переключение на другую раздачу")
+        self._piece_cache.clear()
+        self._time_index.clear()
+        self._time_index_busy.clear()
+        if self._handle and self._handle.is_valid():
+            try:
+                self._session.remove_torrent(self._handle)
+            except Exception as exc:
+                logger.debug("Не удалось удалить предыдущий торрент: %s", exc)
+        self._handle = None
+        self._info_hash = None
+        self._torrent_info = None
+        self._error_message = None
+        self._episodes = []
+        self._subtitle_files = []
+        self._active_episode_index = None
+        self._active_file_index = None
+        self._active_first_piece = 0
+        self._active_last_piece = 0
+        self._head_end_piece = 0
+        self._tail_start_piece = 0
+        self._cursor_piece = 0
+        self._open_pieces.clear()
+        self._deadline_pieces.clear()
+        self._preferred_file_index = None
+        self._prefetch_active_episode_index = None
+        self._metadata_processed = False
+        self._metadata_ready_event = asyncio.Event()
+
+    async def add_magnet(self, magnet_uri: str, preferred_file_index: int | None = None) -> dict[str, Any]:
+        magnet_uri = magnet_uri.strip()
+        if not magnet_uri.lower().startswith("magnet:"):
+            raise ValueError("Ссылка должна начинаться с magnet:")
+
+        self._clear_active_torrent()
+        self._preferred_file_index = preferred_file_index
+        params = lt.parse_magnet_uri(magnet_uri)
+        params.save_path = str(self.download_dir)
+        params.flags |= lt.torrent_flags.sequential_download | lt.torrent_flags.default_dont_download
+        self._save_path = self.download_dir
+        self._source_label = magnet_uri
+
+        self._handle = self._session.add_torrent(params)
+        self._info_hash = _extract_info_hash(self._handle)
+
+        # Подключаем локальных пиров, если указаны через x.pe
+        for host, port in _parse_magnet_peers(magnet_uri):
+            try:
+                self._handle.connect_peer((host, port))
+            except Exception:
+                pass
+
+        # Если метаданные уже доступны сразу, обработаем их
+        if self._handle.status().has_metadata:
+            await self._on_metadata_ready(preferred_file_index=preferred_file_index)
+
+        return self.get_status()
+
+    async def add_torrent_bytes(
+        self,
+        raw_bytes: bytes,
+        source_name: str = "file.torrent",
+        extra_peers: list[tuple[str, int]] | None = None,
+        preferred_file_index: int | None = None,
+    ) -> dict[str, Any]:
+        if not raw_bytes:
+            raise ValueError("Пустой .torrent файл")
+
+        decoded = lt.bdecode(raw_bytes)
+        if not decoded:
+            raise ValueError("Не удалось разобрать .torrent файл")
+
+        ti = lt.torrent_info(decoded)
+        self._clear_active_torrent()
+        self._preferred_file_index = preferred_file_index
+
+        params = lt.add_torrent_params()
+        params.ti = ti
+        params.save_path = str(self.download_dir)
+        params.flags |= lt.torrent_flags.sequential_download | lt.torrent_flags.default_dont_download
+        self._save_path = self.download_dir
+        self._source_label = source_name
+
+        self._handle = self._session.add_torrent(params)
+        self._info_hash = _extract_info_hash(self._handle)
+        self._torrent_info = ti
+
+        if extra_peers:
+            for host, port in extra_peers:
+                try:
+                    self._handle.connect_peer((host, port))
+                except Exception:
+                    pass
+
+        await self._on_metadata_ready(preferred_file_index=preferred_file_index)
+        return self.get_status()
+
+    def connect_peer(self, host: str, port: int) -> None:
+        if self._handle and self._handle.is_valid():
+            self._handle.connect_peer((host, int(port)))
+
+    async def _on_metadata_ready(self, preferred_file_index: int | None = None) -> None:
+        if not self._handle or not self._handle.is_valid() or self._metadata_processed:
+            return
+        ti = self._handle.torrent_file()
+        if ti is None:
+            return
+
+        self._torrent_info = ti
+        self._metadata_processed = True
+        fs = ti.files()
+
+        raw_videos: list[dict[str, Any]] = []
+        raw_subs: list[dict[str, Any]] = []
+
+        for idx in range(fs.num_files()):
+            rel_path = fs.file_path(idx).replace("\\", "/")
+            size = int(fs.file_size(idx))
+            name = Path(rel_path).name
+            ext = Path(name).suffix.lower()
+
+            if ext in VIDEO_EXTENSIONS:
+                raw_videos.append(
+                    {
+                        "file_index": idx,
+                        "rel_path": rel_path,
+                        "name": name,
+                        "stem": Path(name).stem.lower(),
+                        "size": size,
+                    }
+                )
+            elif ext in SUBTITLE_EXTENSIONS and size < 15 * 1024 * 1024:
+                raw_subs.append(
+                    {
+                        "file_index": idx,
+                        "rel_path": rel_path,
+                        "name": name,
+                        "stem": Path(name).stem.lower(),
+                        "ext": ext,
+                        "size": size,
+                    }
+                )
+
+        # Фильтруем sample-файлы, если в раздаче есть полноценные серии (>= 50 МБ)
+        has_large_video = any(v["size"] >= 50 * 1024 * 1024 for v in raw_videos)
+        if has_large_video:
+            filtered = [
+                v for v in raw_videos
+                if not ("sample" in v["name"].lower() and v["size"] < 35 * 1024 * 1024)
+            ]
+            if filtered:
+                raw_videos = filtered
+
+        # Натуральная сортировка серий: Серия 2 идёт строго перед Серией 10
+        raw_videos.sort(key=lambda item: _natural_key(item["rel_path"]))
+
+        for ep_idx, video in enumerate(raw_videos):
+            video["index"] = ep_idx
+            video["subtitles"] = self._match_subtitles_for_video(video, raw_subs, len(raw_videos))
+
+        self._episodes = raw_videos
+        self._subtitle_files = raw_subs
+        self._metadata_ready_event.set()
+
+        if self._episodes:
+            # Автоматический выбор первой серии (или восстановленной, если явно передана)
+            target_ep = 0
+            if preferred_file_index is not None:
+                for ep in self._episodes:
+                    if ep["file_index"] == preferred_file_index:
+                        target_ep = ep["index"]
+                        break
+            self.select_episode(target_ep)
+
+    def _match_subtitles_for_video(
+        self,
+        video: dict[str, Any],
+        subs: list[dict[str, Any]],
+        total_videos: int,
+    ) -> list[dict[str, Any]]:
+        matched: list[dict[str, Any]] = []
+        v_stem = video["stem"]
+        v_ep_match = EPISODE_PATTERN.search(v_stem)
+        v_ep_tag = v_ep_match.group(0).lower() if v_ep_match else None
+
+        for sub in subs:
+            s_stem = sub["stem"]
+            if total_videos == 1:
+                matched.append(sub)
+                continue
+            if s_stem == v_stem or s_stem.startswith(v_stem + ".") or s_stem.startswith(v_stem + "_") or s_stem.startswith(v_stem + "-"):
+                matched.append(sub)
+                continue
+            if v_ep_tag:
+                s_ep_match = EPISODE_PATTERN.search(s_stem)
+                if s_ep_match and s_ep_match.group(0).lower() == v_ep_tag:
+                    matched.append(sub)
+        return matched
+
+    def select_episode(self, episode_index: int) -> dict[str, Any]:
+        if not self._handle or not self._torrent_info or not self._episodes:
+            raise RuntimeError("Раздача ещё не готова или не содержит видеофайлов")
+
+        if episode_index < 0 or episode_index >= len(self._episodes):
+            raise IndexError(f"Некорректный индекс серии: {episode_index}")
+
+        episode = self._episodes[episode_index]
+        file_index = int(episode["file_index"])
+        file_size = int(episode["size"])
+        fs = self._torrent_info.files()
+
+        # Включаем нативный последовательный режим, чтобы libtorrent не использовал rarest-first
+        self._handle.set_flags(lt.torrent_flags.sequential_download)
+
+        # Жёсткий горизонт: ВСЕМ видеофайлам (включая активный!) ставим файловый приоритет 0,
+        # а затем открываем через piece_priority только узкий фронт подряд от курсора просмотра.
+        # Так ни один личер из роя не сможет прислать случайный кусок из середины/конца серии.
+        prios = [0] * fs.num_files()
+        for sub in episode.get("subtitles", []):
+            sub_idx = int(sub["file_index"])
+            if 0 <= sub_idx < len(prios):
+                prios[sub_idx] = 7
+
+        self._handle.prioritize_files(prios)
+
+        self._active_episode_index = episode_index
+        self._active_file_index = file_index
+
+        first_req = self._torrent_info.map_file(file_index, 0, 1)
+        last_req = self._torrent_info.map_file(file_index, max(0, file_size - 1), 1)
+        self._active_first_piece = int(first_req.piece)
+        self._active_last_piece = int(last_req.piece)
+        self._cursor_piece = self._active_first_piece
+
+        self._open_pieces.clear()
+        self._deadline_pieces.clear()
+        self._handle.clear_piece_deadlines()
+
+        # Служебные границы заголовка (до ~4 МБ) и хвоста (до ~2 МБ, индекс Cues/moov)
+        piece_len = max(1, int(self._torrent_info.piece_length()))
+        head_count = max(1, min(8, (4 * 1024 * 1024 + piece_len - 1) // piece_len))
+        self._head_end_piece = min(self._active_last_piece, self._active_first_piece + head_count - 1)
+        tail_count = max(1, min(2, (2 * 1024 * 1024 + piece_len - 1) // piece_len))
+        self._tail_start_piece = max(self._active_first_piece, self._active_last_piece - tail_count + 1)
+
+        # Запускаем жёсткий последовательный горизонт с самого начала файла
+        self._apply_sliding_window(self._active_first_piece, force_clear=True)
+
+        return episode
+
+    def select_episode_by_file_index(self, file_index: int) -> dict[str, Any]:
+        for ep in self._episodes:
+            if ep["file_index"] == file_index:
+                return self.select_episode(ep["index"])
+        raise IndexError(f"Файл {file_index} не найден в списке серий")
+
+    def update_playback_cursor(self, file_index: int, byte_offset: int) -> None:
+        if not self._handle or not self._torrent_info or file_index != self._active_file_index:
+            return
+        episode = self.get_active_episode()
+        if not episode:
+            return
+        safe_offset = max(0, min(int(byte_offset), max(0, int(episode["size"]) - 1)))
+        cursor_piece = int(self._torrent_info.map_file(file_index, safe_offset, 1).piece)
+        jump = abs(cursor_piece - self._cursor_piece)
+        now = time.monotonic()
+
+        if jump > 6:
+            # Умная перемотка: отменяем старые дедлайны и перенаправляем загрузку в новую точку
+            self._cursor_piece = cursor_piece
+            self._apply_sliding_window(cursor_piece, force_clear=True)
+            self._last_window_update = now
+        elif cursor_piece > self._cursor_piece or (now - self._last_window_update) > 0.8:
+            self._cursor_piece = cursor_piece
+            self._apply_sliding_window(cursor_piece, force_clear=False)
+            self._last_window_update = now
+
+    def seek_to_ratio(self, file_index: int, ratio: float) -> None:
+        if not self._handle or not self._torrent_info or file_index != self._active_file_index:
+            return
+        episode = self.get_active_episode()
+        if not episode:
+            return
+        clamped = max(0.0, min(0.995, float(ratio)))
+        byte_offset = int(clamped * max(0, int(episode["size"]) - 1))
+        cursor_piece = int(self._torrent_info.map_file(file_index, byte_offset, 1).piece)
+        self._cursor_piece = max(self._active_first_piece, min(cursor_piece, self._active_last_piece))
+        self._apply_sliding_window(self._cursor_piece, force_clear=True)
+        self._last_window_update = time.monotonic()
+
+    async def _read_range(self, file_index: int, start: int, length: int) -> bytes:
+        buf = bytearray()
+        async for chunk in self.iter_file_bytes(file_index, start, start + length - 1, is_probe=True):
+            buf.extend(chunk)
+        return bytes(buf[:length])
+
+    async def ensure_time_index(self, file_index: int) -> bool:
+        """Строит индекс время->байт по Cues MKV/WebM (нужен для точной перемотки и полоски загрузки)."""
+        if file_index in self._time_index:
+            return True
+        if file_index in self._time_index_busy:
+            return False
+        info = self.get_file_info(file_index)
+        if not info or Path(info["name"]).suffix.lower() not in (".mkv", ".webm"):
+            return False
+        self._time_index_busy.add(file_index)
+        active_hash = self._info_hash
+        try:
+            size = int(info["size"])
+            head = await self._read_range(file_index, 0, min(size, 256 * 1024))
+            seg = parse_segment_head(head)
+            if not seg or seg["cues_rel"] is None:
+                return False
+            cues_abs = seg["segment_start"] + seg["cues_rel"]
+            if cues_abs >= size:
+                return False
+            hdr = await self._read_range(file_index, cues_abs, min(16, size - cues_abs))
+            hs = element_header_size(hdr)
+            if not hs:
+                return False
+            total = min(hs[0] + hs[1], 16 * 1024 * 1024, size - cues_abs)
+            cues_data = await self._read_range(file_index, cues_abs, total)
+            points = parse_cues(cues_data, seg["segment_start"], seg["timescale"])
+            if len(points) < 2 or self._info_hash != active_hash:
+                return False
+            self._time_index[file_index] = ([p[0] for p in points], [p[1] for p in points])
+            logger.info("Индекс время->байт построен: %d точек (file=%d)", len(points), file_index)
+            return True
+        except Exception as exc:
+            logger.info("Не удалось построить индекс Cues: %s", exc)
+            return False
+        finally:
+            self._time_index_busy.discard(file_index)
+
+    def has_time_index(self, file_index: int) -> bool:
+        return file_index in self._time_index
+
+    def byte_for_time(self, file_index: int, t: float) -> int | None:
+        idx = self._time_index.get(file_index)
+        if not idx:
+            return None
+        times, offsets = idx
+        i = max(0, bisect.bisect_right(times, float(t)) - 1)
+        return offsets[i]
+
+    def time_for_byte(self, file_index: int, byte_offset: float) -> float | None:
+        idx = self._time_index.get(file_index)
+        if not idx:
+            return None
+        times, offsets = idx
+        i = bisect.bisect_right(offsets, byte_offset) - 1
+        if i < 0:
+            return 0.0
+        if i >= len(offsets) - 1:
+            return times[-1]
+        span = offsets[i + 1] - offsets[i]
+        if span <= 0:
+            return times[i]
+        frac = (byte_offset - offsets[i]) / span
+        return times[i] + frac * (times[i + 1] - times[i])
+
+    def seek_to_time(self, file_index: int, t: float) -> bool:
+        """Направляет загрузку на реальный байт, соответствующий времени (по Cues)."""
+        if not self._handle or not self._torrent_info or file_index != self._active_file_index:
+            return False
+        off = self.byte_for_time(file_index, t)
+        if off is None:
+            return False
+        piece = int(self._torrent_info.map_file(file_index, int(off), 1).piece)
+        self._cursor_piece = max(self._active_first_piece, min(piece, self._active_last_piece))
+        self._apply_sliding_window(self._cursor_piece, force_clear=True)
+        self._last_window_update = time.monotonic()
+        return True
+
+    def ranges_to_time(self, file_index: int, ranges: list[list[float]], duration: float) -> list[list[float]]:
+        """Переводит скачанные диапазоны (доли файла по байтам) в доли длительности по времени."""
+        if duration <= 0 or file_index not in self._time_index:
+            return ranges
+        info = self.get_file_info(file_index)
+        if not info:
+            return ranges
+        size = float(info["size"])
+        out: list[list[float]] = []
+        for a, b in ranges:
+            ta = self.time_for_byte(file_index, a * size)
+            tb = self.time_for_byte(file_index, b * size) if b < 0.9999 else duration
+            if ta is None or tb is None:
+                return ranges
+            out.append([round(max(0.0, min(1.0, ta / duration)), 4), round(max(0.0, min(1.0, tb / duration)), 4)])
+        return out
+
+    def _apply_sliding_window(self, start_piece: int, force_clear: bool = False) -> None:
+        if not self._handle or not self._torrent_info or self._active_file_index is None:
+            return
+        start_p = max(self._active_first_piece, min(start_piece, self._active_last_piece))
+        piece_len = max(1, int(self._torrent_info.piece_length()))
+        # Открываем только узкий фронт (~64 МБ, 3..32 кусков подряд)
+        horizon_count = max(6, min(48, (128 * 1024 * 1024 + piece_len - 1) // piece_len))
+
+        if force_clear:
+            self._handle.clear_piece_deadlines()
+            self._deadline_pieces.clear()
+
+        desired: dict[int, int] = {}
+        deadlines: dict[int, int] = {}
+
+        # Заголовок файла (первый кусок — абсолютный приоритет 0 мс для мгновенного старта)
+        for offset, p in enumerate(range(self._active_first_piece, self._head_end_piece + 1)):
+            if not self._handle.have_piece(p):
+                desired[p] = 7
+                deadlines[p] = 0 if offset == 0 else 40 + offset * 40
+
+        # Хвост файла (индекс Cues в MKV / moov в MP4 — после куска №0)
+        for p in range(self._tail_start_piece, self._active_last_piece + 1):
+            if not self._handle.have_piece(p):
+                desired[p] = 7
+                deadlines[p] = 250
+
+        # Строго последовательный фронт от курсора вперёд
+        idx = 0
+        for p in range(start_p, self._active_last_piece + 1):
+            if self._handle.have_piece(p):
+                continue
+            if idx == 0:
+                desired[p] = 7
+                deadlines[p] = 0
+            elif idx == 1:
+                desired[p] = 7
+                deadlines[p] = 150
+            else:
+                desired[p] = max(desired.get(p, 0), 6)
+            idx += 1
+            if idx >= horizon_count:
+                break
+
+        # Если до конца файла всё уже скачано — докачиваем пропущенное начало после перемотки
+        backfill = 0
+        if idx == 0 and start_p > self._active_first_piece:
+            for p in range(self._active_first_piece, start_p):
+                if self._handle.have_piece(p):
+                    continue
+                desired[p] = max(desired.get(p, 0), 6)
+                backfill += 1
+                if backfill >= horizon_count:
+                    break
+
+        # Предзагрузка следующей серии (Next-Episode Prefetch), когда текущая докачалась на 100%
+        self._prefetch_active_episode_index = None
+        if idx == 0 and backfill == 0 and self._active_episode_index is not None:
+            next_idx = self._active_episode_index + 1
+            if 0 <= next_idx < len(self._episodes):
+                next_ep = self._episodes[next_idx]
+                next_fi = int(next_ep["file_index"])
+                next_size = int(next_ep["size"])
+                if next_size > 0:
+                    next_first = int(self._torrent_info.map_file(next_fi, 0, 1).piece)
+                    next_last = int(self._torrent_info.map_file(next_fi, max(0, next_size - 1), 1).piece)
+                    prefetch_limit = max(2, min(16, (32 * 1024 * 1024 + piece_len - 1) // piece_len))
+                    prefetched_any = False
+                    pf_count = 0
+                    for p in range(next_first, next_last + 1):
+                        if self._handle.have_piece(p):
+                            continue
+                        desired[p] = max(desired.get(p, 0), 5)
+                        prefetched_any = True
+                        pf_count += 1
+                        if pf_count >= prefetch_limit:
+                            break
+                    if not self._handle.have_piece(next_last):
+                        desired[next_last] = max(desired.get(next_last, 0), 5)
+                        prefetched_any = True
+                    # Внешние субтитры следующей серии
+                    for sub in next_ep.get("subtitles", []):
+                        sub_fi = int(sub["file_index"])
+                        if self._handle.file_priority(sub_fi) == 0:
+                            self._handle.file_priority(sub_fi, 5)
+                    if prefetched_any:
+                        self._prefetch_active_episode_index = next_idx
+
+        # Применяем дифф: всё за пределами фронта сбрасываем строго в 0 (dont_download)
+        for p in list(self._open_pieces.keys()):
+            if self._handle.have_piece(p):
+                self._open_pieces.pop(p, None)
+                self._deadline_pieces.discard(p)
+            elif p not in desired:
+                self._handle.piece_priority(p, 0)
+                self._handle.reset_piece_deadline(p)
+                self._open_pieces.pop(p, None)
+                self._deadline_pieces.discard(p)
+
+        for p, prio in desired.items():
+            if self._open_pieces.get(p) != prio:
+                self._handle.piece_priority(p, prio)
+                self._open_pieces[p] = prio
+
+        for p, dl_ms in deadlines.items():
+            if p not in self._deadline_pieces:
+                self._handle.set_piece_deadline(p, dl_ms)
+                self._deadline_pieces.add(p)
+
+        self._sync_upload_limit(bool(desired))
+
+    def get_active_episode(self) -> dict[str, Any] | None:
+        if self._active_episode_index is None or not (0 <= self._active_episode_index < len(self._episodes)):
+            return None
+        return self._episodes[self._active_episode_index]
+
+    def get_file_info(self, file_index: int) -> dict[str, Any] | None:
+        if not self._torrent_info:
+            return None
+        fs = self._torrent_info.files()
+        if not (0 <= file_index < fs.num_files()):
+            return None
+        rel_path = fs.file_path(file_index).replace("\\", "/")
+        return {
+            "file_index": file_index,
+            "rel_path": rel_path,
+            "name": Path(rel_path).name,
+            "size": int(fs.file_size(file_index)),
+            "full_path": self._save_path / rel_path,
+        }
+
+    def get_info_hash(self) -> str | None:
+        return self._info_hash
+
+    def get_torrent_name(self) -> str:
+        if self._torrent_info:
+            return str(self._torrent_info.name())
+        if self._handle and self._handle.is_valid():
+            return str(self._handle.status().name or "")
+        return ""
+
+    def get_source_label(self) -> str:
+        return self._source_label
+
+    async def read_piece_bytes(self, piece_idx: int, file_index: int | None = None, file_offset: int = 0) -> bytes:
+        if not self._handle or not self._info_hash or not self._torrent_info:
+            raise RuntimeError("Нет активной раздачи")
+
+        cached = self._cache_get(self._info_hash, piece_idx)
+        if cached is not None:
+            return cached
+
+        loop = asyncio.get_running_loop()
+        key = (self._info_hash, piece_idx)
+        fut: asyncio.Future[bytes] = loop.create_future()
+        self._pending_reads.setdefault(key, []).append(fut)
+
+        try:
+            self._handle.read_piece(piece_idx)
+        except Exception as exc:
+            self._pending_reads.pop(key, None)
+            raise RuntimeError(f"Ошибка вызова read_piece({piece_idx}): {exc}") from exc
+
+        try:
+            return await asyncio.wait_for(fut, timeout=4.0)
+        except asyncio.TimeoutError:
+            # Убираем зависший Future и пробуем резервное чтение файла с диска (если кусок уже скачан)
+            waiters = self._pending_reads.get(key, [])
+            if fut in waiters:
+                waiters.remove(fut)
+            if file_index is not None and self._handle.have_piece(piece_idx):
+                data = await self._fallback_disk_piece_read(piece_idx)
+                if data is not None:
+                    self._cache_put(self._info_hash, piece_idx, data)
+                    return data
+            raise RuntimeError(f"Таймаут чтения куска {piece_idx}")
+
+    async def _fallback_disk_piece_read(self, piece_idx: int) -> bytes | None:
+        if not self._torrent_info:
+            return None
+        ti = self._torrent_info
+        piece_len = int(ti.piece_size(piece_idx))
+        fs = ti.files()
+        slices = ti.map_block(piece_idx, 0, piece_len)
+        save_path = self._save_path
+
+        def _read_sync() -> bytes:
+            out = bytearray()
+            for sl in slices:
+                rel_path = fs.file_path(sl.file_index)
+                fpath = save_path / rel_path
+                with open(fpath, "rb") as fh:
+                    fh.seek(sl.offset)
+                    chunk = fh.read(sl.size)
+                    out.extend(chunk)
+            return bytes(out)
+
+        try:
+            return await asyncio.to_thread(_read_sync)
+        except OSError:
+            return None
+
+    async def iter_file_bytes(
+        self,
+        file_index: int,
+        start_offset: int,
+        end_offset: int,
+        is_probe: bool = False,
+    ) -> AsyncIterator[bytes]:
+        if not self._handle or not self._torrent_info or not self._info_hash:
+            raise RuntimeError("Нет активной раздачи")
+
+        active_hash = self._info_hash
+        ti = self._torrent_info
+        file_info = self.get_file_info(file_index)
+        if not file_info:
+            raise FileNotFoundError(f"Файл {file_index} не найден в раздаче")
+
+        file_size = int(file_info["size"])
+        if file_size == 0 or start_offset >= file_size:
+            return
+
+        end_offset = min(int(end_offset), file_size - 1)
+        pos = max(0, int(start_offset))
+        piece_len = int(ti.piece_length())
+        head_read_threshold = max(4 * 1024 * 1024, piece_len * 2)
+        tail_read_threshold = max(0, file_size - max(4 * 1024 * 1024, piece_len * 2))
+        is_head_index_read = pos < head_read_threshold and self._cursor_piece > self._head_end_piece + 2
+        is_tail_index_read = pos >= tail_read_threshold and self._cursor_piece < self._tail_start_piece - 2
+
+        if not is_probe and not is_head_index_read and not is_tail_index_read:
+            self.update_playback_cursor(file_index, pos)
+        t_start = time.monotonic()
+        first_chunk_logged = is_probe
+
+        while pos <= end_offset:
+            if not self._running or not self._handle or self._info_hash != active_hash:
+                return
+
+            req_len = min(end_offset - pos + 1, piece_len)
+            req = ti.map_file(file_index, pos, req_len)
+            piece_idx = int(req.piece)
+
+            piece_data = self._cache_get(active_hash, piece_idx)
+            if piece_data is None:
+                if not self._handle.have_piece(piece_idx):
+                    # Мгновенный приоритет запрошенному куску и нескольким следующим
+                    self._handle.piece_priority(piece_idx, 7)
+                    self._open_pieces[piece_idx] = 7
+                    self._handle.set_piece_deadline(piece_idx, 0)
+                    self._deadline_pieces.add(piece_idx)
+                    for step in range(1, 4):
+                        next_p = piece_idx + step
+                        if next_p <= self._active_last_piece and not self._handle.have_piece(next_p):
+                            self._handle.piece_priority(next_p, 7)
+                            self._open_pieces[next_p] = 7
+                            self._handle.set_piece_deadline(next_p, step * 60)
+                            self._deadline_pieces.add(next_p)
+
+                    # Ждём загрузки нужного куска
+                    wait_start = time.monotonic()
+                    while not self._handle.have_piece(piece_idx):
+                        if not self._running or not self._handle or self._info_hash != active_hash:
+                            return
+                        if time.monotonic() - wait_start > 180:
+                            raise RuntimeError(f"Превышено время ожидания куска {piece_idx}")
+                        await asyncio.sleep(0.08)
+
+                piece_data = await self.read_piece_bytes(piece_idx, file_index=file_index, file_offset=pos)
+
+            slice_start = int(req.start)
+            slice_end = slice_start + int(req.length)
+            chunk = piece_data[slice_start:slice_end]
+            if not chunk:
+                break
+
+            if not first_chunk_logged:
+                first_chunk_logged = True
+                logger.info(
+                    "Диагностика: старт чтения offset=%d (кусок %d, курсор %d) -> первые данные через %.2f с",
+                    start_offset, piece_idx, self._cursor_piece, time.monotonic() - t_start,
+                )
+            yield chunk
+            pos += len(chunk)
+
+            if not is_probe and not is_head_index_read and not is_tail_index_read and file_index == self._active_file_index:
+                self.update_playback_cursor(file_index, pos)
+
+    async def read_entire_file_bytes(self, file_index: int, max_bytes: int = 15 * 1024 * 1024) -> bytes:
+        info = self.get_file_info(file_index)
+        if not info:
+            raise FileNotFoundError(f"Файл {file_index} не найден")
+        size = int(info["size"])
+        if size > max_bytes:
+            raise ValueError("Файл субтитров слишком большой")
+        # Приоритет для файла субтитров, если он ещё не скачан
+        if self._handle and self._torrent_info:
+            if self._handle.file_priority(file_index) == 0:
+                self._handle.file_priority(file_index, 7)
+        buf = bytearray()
+        async for chunk in self.iter_file_bytes(file_index, 0, size - 1, is_probe=True):
+            buf.extend(chunk)
+        return bytes(buf)
+
+    async def materialize_subtitle_utf8(self, sub_file_index: int, out_dir: Path) -> Path:
+        """Скачивает внешний файл субтитров из торрента и сохраняет его в UTF-8 для mpv."""
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        info = self.get_file_info(sub_file_index)
+        if not info:
+            raise FileNotFoundError(f"Файл субтитров {sub_file_index} не найден")
+        raw = await self.read_entire_file_bytes(sub_file_index)
+        text = None
+        for enc in ("utf-8-sig", "cp1251", "latin-1"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            text = raw.decode("utf-8", errors="replace")
+        safe_name = f"{self._info_hash or 'sub'}_{sub_file_index}_{info['name']}"
+        out_path = out_dir / safe_name
+        out_path.write_text(text, encoding="utf-8")
+        return out_path
+
+    def _compute_downloaded_ranges(self) -> list[list[float]]:
+        if not self._handle or not self._torrent_info or self._active_file_index is None:
+            return []
+        first_p = self._active_first_piece
+        last_p = self._active_last_piece
+        total_p = max(1, last_p - first_p + 1)
+
+        ranges: list[list[float]] = []
+        run_start: int | None = None
+
+        for idx in range(total_p):
+            have = self._handle.have_piece(first_p + idx)
+            if have and run_start is None:
+                run_start = idx
+            elif not have and run_start is not None:
+                ranges.append([round(run_start / total_p, 4), round(idx / total_p, 4)])
+                run_start = None
+
+        if run_start is not None:
+            ranges.append([round(run_start / total_p, 4), 1.0])
+
+        # Ограничиваем количество интервалов для лёгкого рендера таймлайна
+        if len(ranges) > 150:
+            merged: list[list[float]] = []
+            step = len(ranges) / 150.0
+            i = 0.0
+            while int(i) < len(ranges):
+                chunk = ranges[int(i) : max(int(i) + 1, int(i + step))]
+                merged.append([chunk[0][0], chunk[-1][1]])
+                i += step
+            ranges = merged
+
+        return ranges
+
+    def get_status(self) -> dict[str, Any]:
+        if not self._handle or not self._handle.is_valid():
+            return {
+                "state": "error" if self._error_message else "idle",
+                "error": self._error_message,
+                "info_hash": None,
+                "name": "",
+                "download_rate": 0,
+                "upload_rate": 0,
+                "num_peers": 0,
+                "num_seeds": 0,
+                "has_metadata": False,
+                "sequential": False,
+                "episodes": [],
+                "active_episode_index": None,
+                "active_file_index": None,
+                "file_progress": 0.0,
+                "downloaded_ranges": [],
+            }
+
+        status = self._handle.status()
+        has_meta = bool(status.has_metadata and self._torrent_info is not None)
+
+        state = "metadata"
+        if self._error_message:
+            state = "error"
+        elif has_meta:
+            if status.is_seeding:
+                state = "seeding"
+            else:
+                state = "downloading"
+
+        file_progress_list: list[int] = []
+        if has_meta:
+            try:
+                file_progress_list = list(self._handle.file_progress())
+            except Exception:
+                file_progress_list = []
+
+        episodes_out: list[dict[str, Any]] = []
+        active_file_progress = 0.0
+        for ep in self._episodes:
+            f_idx = int(ep["file_index"])
+            size = int(ep["size"])
+            done = int(file_progress_list[f_idx]) if f_idx < len(file_progress_list) else 0
+            prog = (done / size) if size > 0 else 0.0
+            if f_idx == self._active_file_index:
+                active_file_progress = prog
+            episodes_out.append(
+                {
+                    "index": ep["index"],
+                    "file_index": f_idx,
+                    "name": ep["name"],
+                    "rel_path": ep["rel_path"],
+                    "size": size,
+                    "downloaded_bytes": done,
+                    "progress": round(min(1.0, max(0.0, prog)), 4),
+                    "is_active": f_idx == self._active_file_index,
+                    "is_prefetching": ep["index"] == self._prefetch_active_episode_index,
+                }
+            )
+
+        return {
+            "state": state,
+            "error": self._error_message,
+            "info_hash": self._info_hash,
+            "name": self.get_torrent_name(),
+            "download_rate": int(status.download_rate),
+            "upload_rate": int(status.upload_rate),
+            "num_peers": int(status.num_peers),
+            "num_seeds": int(status.num_seeds),
+            "has_metadata": has_meta,
+            "sequential": bool(status.flags & lt.torrent_flags.sequential_download),
+            "episodes": episodes_out,
+            "active_episode_index": self._active_episode_index,
+            "active_file_index": self._active_file_index,
+            "file_progress": round(min(1.0, max(0.0, active_file_progress)), 4),
+            "downloaded_ranges": self._compute_downloaded_ranges() if has_meta else [],
+        }
