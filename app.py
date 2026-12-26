@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import os
 import shutil
@@ -10,7 +11,7 @@ import socket
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Coroutine
+from typing import Any, Callable, Coroutine
 from urllib.parse import quote
 
 from aiohttp import web
@@ -381,6 +382,23 @@ class EmbeddedBackendServer:
         if self._loop is None or not self._loop.is_running():
             raise RuntimeError("Фоновый сервер не запущен")
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return fut.result(timeout=timeout)
+
+    def call_sync(self, fn: Callable[..., Any], *args: Any, timeout: float = 10.0, **kwargs: Any) -> Any:
+        """Выполняет синхронную функцию внутри потока asyncio-цикла backend-сервера."""
+        if self._loop is None or not self._loop.is_running():
+            return fn(*args, **kwargs)
+        if threading.current_thread() is self._thread:
+            return fn(*args, **kwargs)
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+        def _invoke() -> None:
+            try:
+                fut.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                fut.set_exception(exc)
+
+        self._loop.call_soon_threadsafe(_invoke)
         return fut.result(timeout=timeout)
 
     def clear_cache_sync(self) -> int:

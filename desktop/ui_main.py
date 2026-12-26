@@ -1166,8 +1166,8 @@ class SettingsDialog(QDialog):
             seeding_enabled=self.seeding_cb.isChecked(),
             aniskip_enabled=self.aniskip_cb.isChecked(),
         )
-        self.backend.torrent.set_download_dir(self.backend.store.get_download_dir())
-        self.backend.torrent.set_seeding_enabled(bool(updated.get("seeding_enabled", False)))
+        self.backend.call_sync(self.backend.torrent.set_download_dir, self.backend.store.get_download_dir())
+        self.backend.call_sync(self.backend.torrent.set_seeding_enabled, bool(updated.get("seeding_enabled", False)))
         self.accept()
 
 
@@ -2750,7 +2750,7 @@ class MainWindow(QMainWindow):
                 magnet_or_source=pending["magnet"],
                 source_kind="magnet",
             )
-        self.backend.torrent.select_episode(chosen_ep_idx)
+        self.backend.call_sync(self.backend.torrent.select_episode, chosen_ep_idx)
         self.ensure_mpv_started()
         self._enter_player_mode()
 
@@ -2783,8 +2783,7 @@ class MainWindow(QMainWindow):
                 self._force_start_from_zero = bool(start_from_zero)
                 self.ensure_mpv_started()
                 self._enter_player_mode()
-                self.hud.buffer_badge.setText("Поиск пиров и метаданных...")
-                self.hud.buffer_badge.show()
+                self._set_buffer_text("Поиск пиров и метаданных...")
                 st = self.backend.call_async(
                     self.backend.torrent.add_magnet(
                         magnet_clean, preferred_file_index=preferred_file_index, auto_select=True
@@ -2823,7 +2822,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._pending_magnet_pick = None
             self.magnet_wait_card.hide()
-            self.hud.buffer_badge.hide()
+            self._set_buffer_text("")
             self._source_kind = ""
             self.go_home()
             self._show_open_error(str(exc), inline=True)
@@ -2869,8 +2868,7 @@ class MainWindow(QMainWindow):
             self._sub_wish = None
             self._reset_playback_state()
             self._enter_player_mode()
-            self.hud.buffer_badge.setText(f"Открытие {path.name}...")
-            self.hud.buffer_badge.show()
+            self._set_buffer_text(f"Открытие {path.name}...")
 
             saved_copy: Path | None = None
             if ih_hint:
@@ -2897,7 +2895,7 @@ class MainWindow(QMainWindow):
                     torrent_file_path=str(saved_copy),
                 )
         except Exception as exc:
-            self.hud.buffer_badge.hide()
+            self._set_buffer_text("")
             self._source_kind = ""
             self.go_home()
             self._show_open_error(str(exc), inline=True)
@@ -2906,6 +2904,14 @@ class MainWindow(QMainWindow):
         self.ensure_mpv_started()
         self._save_progress()
         self._cancel_next_ep()
+        if self._source_kind == "torrent" or self._pending_magnet_pick is not None:
+            self._pending_magnet_pick = None
+            if hasattr(self, "magnet_wait_card"):
+                self.magnet_wait_card.hide()
+            try:
+                self.backend.call_async(self.backend.torrent.stop_active_torrent(), timeout=8.0)
+            except Exception:
+                pass
         self._source_kind = "local"
         self._audio_wish = None
         self._sub_wish = None
@@ -3047,11 +3053,13 @@ class MainWindow(QMainWindow):
     def go_home(self) -> None:
         self._save_progress()
         try:
-            self.backend.torrent.request_resume_save(flush=True)
+            self.backend.call_sync(self.backend.torrent.request_resume_save, flush=True)
         except Exception:
             pass
         self._cancel_next_ep()
         self.mpv.set_pause(True)
+        if self._native_osc and self._mpv_started:
+            self.mpv.send_osc_command("reset-ui")
         _set_prevent_sleep(False)
         self._mode = "start"
         self.hud.hide()
@@ -3065,7 +3073,7 @@ class MainWindow(QMainWindow):
         if self._mode != "start":
             return
         if self._source_kind == "torrent":
-            st = self.backend.torrent.get_status()
+            st = self.backend.call_sync(self.backend.torrent.get_status)
             state = st.get("state")
             err = st.get("error")
             if state not in ("idle", None):
@@ -3594,7 +3602,7 @@ class MainWindow(QMainWindow):
     def _poll_torrent_status(self) -> None:
         if self._mode == "start":
             if self._pending_magnet_pick is not None:
-                st = self.backend.torrent.get_status()
+                st = self.backend.call_sync(self.backend.torrent.get_status)
                 if st.get("state") == "error" or st.get("error"):
                     err_msg = st.get("error") or "Не удалось получить метаданные"
                     self._cancel_pending_magnet_pick(stop_torrent=True)
@@ -3610,7 +3618,7 @@ class MainWindow(QMainWindow):
             return
         if self._mode != "player" or self._source_kind != "torrent":
             return
-        st = self.backend.torrent.get_status()
+        st = self.backend.call_sync(self.backend.torrent.get_status)
         if st.get("state") == "idle":
             return
 
@@ -3639,7 +3647,12 @@ class MainWindow(QMainWindow):
         self.hud.btn_next_ep.setEnabled(ep_idx is not None and ep_idx + 1 < len(self._episodes))
         ranges = st.get("downloaded_ranges") or []
         if st.get("active_file_index") is not None and self.mpv.duration > 0:
-            ranges = self.backend.torrent.ranges_to_time(int(st["active_file_index"]), ranges, self.mpv.duration)
+            ranges = self.backend.call_sync(
+                self.backend.torrent.ranges_to_time,
+                int(st["active_file_index"]),
+                ranges,
+                self.mpv.duration,
+            )
         self._osc_ranges = ranges
         self.hud.timeline.set_downloaded_ranges(ranges)
         self._update_episodes_drawer()
@@ -3694,8 +3707,8 @@ class MainWindow(QMainWindow):
                 saved_dur = float(saved_ep["duration_sec"])
                 if saved_dur > 0:
                     ratio = min(0.995, resume_sec / saved_dur)
-                    self.backend.torrent.seek_to_ratio(int(f_idx), ratio)
-                    self.backend.torrent.set_pending_seek_time(int(f_idx), resume_sec)
+                    self.backend.call_sync(self.backend.torrent.seek_to_ratio, int(f_idx), ratio)
+                    self.backend.call_sync(self.backend.torrent.set_pending_seek_time, int(f_idx), resume_sec)
 
             self._pending_resume_sec = resume_sec if resume_sec > 0 else None
             self._resume_fallback_tried = False
@@ -3745,7 +3758,7 @@ class MainWindow(QMainWindow):
         self.mpv.add_subtitle(file_path, title=title, select=False)
 
     def _schedule_torrent_subtitles(self, info_hash: str, file_index: int) -> None:
-        ep = self.backend.torrent.get_active_episode()
+        ep = self.backend.call_sync(self.backend.torrent.get_active_episode)
         if not ep or int(ep["file_index"]) != file_index:
             return
         expected_key = f"{info_hash}:{file_index}"
@@ -3850,13 +3863,13 @@ class MainWindow(QMainWindow):
             return
         fi = int(self._active_file_index)
         if target_sec <= 0.5:
-            self.backend.torrent.seek_to_ratio(fi, 0.0)
+            self.backend.call_sync(self.backend.torrent.seek_to_ratio, fi, 0.0)
             return
-        if self.backend.torrent.seek_to_time(fi, target_sec):
+        if self.backend.call_sync(self.backend.torrent.seek_to_time, fi, target_sec):
             return
         dur = duration if duration and duration > 0 else self.mpv.duration
         if dur and dur > 0:
-            self.backend.torrent.seek_to_ratio(fi, min(0.995, target_sec / dur))
+            self.backend.call_sync(self.backend.torrent.seek_to_ratio, fi, min(0.995, target_sec / dur))
 
     def _on_position(self, pos: float) -> None:
         if self._pending_resume_sec is not None:
@@ -3923,7 +3936,8 @@ class MainWindow(QMainWindow):
         _set_prevent_sleep(self._mode == "player" and not paused)
         if paused:
             self.hud.set_controls_visible(True)
-            self.mpv.set_sub_pos(90)
+            if not self._native_osc:
+                self.mpv.set_sub_pos(90)
         else:
             self.bump_hud_visibility()
 
@@ -4449,9 +4463,8 @@ class MainWindow(QMainWindow):
                     self.open_local_video(Path(ep_path), build_playlist=True)
             return
         try:
-            self.backend.torrent.select_episode(ep_index)
-            self.hud.buffer_badge.setText("Переключение серии...")
-            self.hud.buffer_badge.show()
+            self.backend.call_sync(self.backend.torrent.select_episode, ep_index)
+            self._set_buffer_text("Переключение серии...")
             self._poll_torrent_status()
         except Exception as exc:
             QMessageBox.warning(self, "Ошибка", str(exc))
@@ -4489,7 +4502,8 @@ class MainWindow(QMainWindow):
         if self._mode != "player":
             return
         self.hud.set_controls_visible(True)
-        self.mpv.set_sub_pos(90)
+        if not self._native_osc:
+            self.mpv.set_sub_pos(90)
         self._hide_hud_timer.start()
 
     def _auto_hide_hud(self) -> None:
@@ -4501,7 +4515,8 @@ class MainWindow(QMainWindow):
         ):
             return
         self.hud.set_controls_visible(False)
-        self.mpv.set_sub_pos(100)
+        if not self._native_osc:
+            self.mpv.set_sub_pos(100)
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
@@ -4541,7 +4556,7 @@ class MainWindow(QMainWindow):
                     break
             self.backend.store.update_progress(
                 info_hash=self._info_hash,
-                name=self.backend.torrent.get_torrent_name(),
+                name=self.backend.call_sync(self.backend.torrent.get_torrent_name),
                 episode_file_index=self._active_file_index,
                 episode_name=ep_name,
                 position_sec=pos,

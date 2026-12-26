@@ -289,6 +289,51 @@ def test_ui_geometry_and_icons() -> None:
             f"Нарушена натуральная сортировка в inspect_torrent_files: {meta['episodes']}"
         )
 
+        # Проверки Этапа 1: потокобезопасность StateStore (RLock + уникальные temp-файлы)
+        import threading as _threading
+        errors_ts: list[Exception] = []
+
+        def _stress_store(tid: int) -> None:
+            try:
+                for step_i in range(25):
+                    ih_s = f"stress_{tid}_{step_i}"
+                    backend.store.update_progress(ih_s, f"Item {ih_s}", position_sec=10.0 + step_i, duration_sec=300.0)
+                    backend.store.register_managed_download(work_dir / f"f_{tid}_{step_i}.mkv", info_hash=ih_s)
+                    backend.store.update_settings(volume=50.0 + (step_i % 50))
+            except Exception as exc:
+                errors_ts.append(exc)
+
+        workers = [_threading.Thread(target=_stress_store, args=(i,)) for i in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=15.0)
+        assert not errors_ts, f"Ошибки при конкурентной записи в StateStore: {errors_ts}"
+
+        # Проверки Этапа 1: _sync_upload_limit и pinned-куски в TorrentManager
+        from backend.torrent_manager import UPLOAD_LIMIT_WHILE_DOWNLOADING
+        tm_unit = backend.torrent
+
+        def _check_upload_limit() -> None:
+            prev_seed = tm_unit._seeding_enabled
+            tm_unit._seeding_enabled = False
+            tm_unit._current_upload_limit = None
+            tm_unit._sync_upload_limit(True)
+            assert tm_unit._current_upload_limit == UPLOAD_LIMIT_WHILE_DOWNLOADING, (
+                f"Ожидался лимит {UPLOAD_LIMIT_WHILE_DOWNLOADING}, получено {tm_unit._current_upload_limit}"
+            )
+            tm_unit._sync_upload_limit(False)
+            assert tm_unit._current_upload_limit == 1024, (
+                f"После завершения загрузки лимит должен снижаться до 1024, получено {tm_unit._current_upload_limit}"
+            )
+            tm_unit.set_seeding_enabled(True)
+            assert tm_unit._current_upload_limit == 0, (
+                f"При seeding_enabled=True лимит должен быть 0, получено {tm_unit._current_upload_limit}"
+            )
+            tm_unit.set_seeding_enabled(prev_seed)
+
+        backend.call_sync(_check_upload_limit)
+
         win.hud.hide()
         win.close()
         app.processEvents()
@@ -685,6 +730,7 @@ def test_auto_resume_and_history() -> None:
                     real_mpv.send_osc_mouse("down", 0.5, 0.95, "left")
                     real_mpv.send_osc_mouse("up", 0.5, 0.95, "left")
                     real_mpv.send_osc_command("toggle-drawer")
+                    real_mpv.send_osc_command("reset-ui")
                     real_mpv.ping_osc("verify_mouse")
                     pong_deadline = time.monotonic() + 3.0
                     while time.monotonic() < pong_deadline and not any(

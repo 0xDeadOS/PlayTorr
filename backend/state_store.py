@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,7 @@ class StateStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.default_download_dir.mkdir(parents=True, exist_ok=True)
 
+        self._lock = threading.RLock()
         self._state: dict[str, Any] = self._load()
 
     def _default_state(self) -> dict[str, Any]:
@@ -125,16 +127,34 @@ class StateStore:
             return self._default_state()
 
     def _save_dict(self, data: dict[str, Any]) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.state_file.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, self.state_file)
+        with self._lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.state_file.with_name(
+                f".state.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                tmp_path.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp_path, self.state_file)
+                        break
+                    except PermissionError:
+                        if attempt >= 2:
+                            raise
+                        time.sleep(0.01)
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     def _save(self) -> None:
-        self._save_dict(self._state)
+        with self._lock:
+            self._save_dict(self._state)
 
     def get_settings(self) -> dict[str, Any]:
-        return dict(self._state["settings"])
+        with self._lock:
+            return dict(self._state["settings"])
 
     def update_settings(
         self,
@@ -151,157 +171,178 @@ class StateStore:
         window_y: int | None = None,
         last_open_dir: str | None = None,
     ) -> dict[str, Any]:
-        if download_dir is not None and download_dir.strip():
-            target = Path(download_dir.strip()).expanduser().resolve()
-            target.mkdir(parents=True, exist_ok=True)
-            self._state["settings"]["download_dir"] = str(target)
-        if cleanup_on_exit is not None:
-            self._state["settings"]["cleanup_on_exit"] = bool(cleanup_on_exit)
-        if seeding_enabled is not None:
-            self._state["settings"]["seeding_enabled"] = bool(seeding_enabled)
-        if aniskip_enabled is not None:
-            self._state["settings"]["aniskip_enabled"] = bool(aniskip_enabled)
-        if volume is not None:
-            self._state["settings"]["volume"] = round(max(0.0, min(130.0, float(volume))), 1)
-        if muted is not None:
-            self._state["settings"]["muted"] = bool(muted)
-        if window_width is not None and int(window_width) >= 600:
-            self._state["settings"]["window_width"] = int(window_width)
-        if window_height is not None and int(window_height) >= 400:
-            self._state["settings"]["window_height"] = int(window_height)
-        if window_maximized is not None:
-            self._state["settings"]["window_maximized"] = bool(window_maximized)
-        if window_x is not None:
-            self._state["settings"]["window_x"] = int(window_x)
-        if window_y is not None:
-            self._state["settings"]["window_y"] = int(window_y)
-        if last_open_dir is not None:
-            self._state["settings"]["last_open_dir"] = str(last_open_dir).strip()
-        self._save()
-        return self.get_settings()
+        with self._lock:
+            if download_dir is not None and download_dir.strip():
+                target = Path(download_dir.strip()).expanduser().resolve()
+                target.mkdir(parents=True, exist_ok=True)
+                self._state["settings"]["download_dir"] = str(target)
+            if cleanup_on_exit is not None:
+                self._state["settings"]["cleanup_on_exit"] = bool(cleanup_on_exit)
+            if seeding_enabled is not None:
+                self._state["settings"]["seeding_enabled"] = bool(seeding_enabled)
+            if aniskip_enabled is not None:
+                self._state["settings"]["aniskip_enabled"] = bool(aniskip_enabled)
+            if volume is not None:
+                self._state["settings"]["volume"] = round(max(0.0, min(130.0, float(volume))), 1)
+            if muted is not None:
+                self._state["settings"]["muted"] = bool(muted)
+            if window_width is not None and int(window_width) >= 600:
+                self._state["settings"]["window_width"] = int(window_width)
+            if window_height is not None and int(window_height) >= 400:
+                self._state["settings"]["window_height"] = int(window_height)
+            if window_maximized is not None:
+                self._state["settings"]["window_maximized"] = bool(window_maximized)
+            if window_x is not None:
+                self._state["settings"]["window_x"] = int(window_x)
+            if window_y is not None:
+                self._state["settings"]["window_y"] = int(window_y)
+            if last_open_dir is not None:
+                self._state["settings"]["last_open_dir"] = str(last_open_dir).strip()
+            self._save()
+            return self.get_settings()
 
     def register_managed_download(self, path: str | Path, info_hash: str | None = None) -> None:
         """Регистрирует путь раздачи, который безопасно удалять при очистке кэша."""
         if not path:
             return
-        resolved = str(Path(path).resolve())
-        norm_new = os.path.normcase(resolved)
-        managed: list[str] = list(self._state.get("managed_downloads") or [])
-        changed = False
-        if not any(os.path.normcase(p) == norm_new for p in managed):
-            managed.append(resolved)
-            self._state["managed_downloads"] = managed
-            changed = True
-        if info_hash:
-            key = _normalize_history_key(info_hash)
-            entry = self._state["history"].get(key)
-            if isinstance(entry, dict) and entry.get("managed_path") != resolved:
-                entry["managed_path"] = resolved
+        with self._lock:
+            resolved = str(Path(path).resolve())
+            norm_new = os.path.normcase(resolved)
+            managed: list[str] = list(self._state.get("managed_downloads") or [])
+            changed = False
+            if not any(os.path.normcase(p) == norm_new for p in managed):
+                managed.append(resolved)
+                self._state["managed_downloads"] = managed
                 changed = True
-        if changed:
-            self._save()
+            if info_hash:
+                key = _normalize_history_key(info_hash)
+                entry = self._state["history"].get(key)
+                if isinstance(entry, dict) and entry.get("managed_path") != resolved:
+                    entry["managed_path"] = resolved
+                    changed = True
+            if changed:
+                self._save()
 
     def get_managed_downloads(self) -> list[Path]:
         """Возвращает список зарегистрированных путей загрузок."""
-        result: list[Path] = []
-        seen: set[str] = set()
-        for raw in self._state.get("managed_downloads") or []:
-            if not raw:
-                continue
-            p = Path(raw)
-            norm = os.path.normcase(str(p))
-            if norm not in seen:
-                seen.add(norm)
-                result.append(p)
-        return result
+        with self._lock:
+            result: list[Path] = []
+            seen: set[str] = set()
+            for raw in self._state.get("managed_downloads") or []:
+                if not raw:
+                    continue
+                p = Path(raw)
+                norm = os.path.normcase(str(p))
+                if norm not in seen:
+                    seen.add(norm)
+                    result.append(p)
+            return result
 
     def clear_managed_downloads(self) -> None:
-        self._state["managed_downloads"] = []
-        self._save()
+        with self._lock:
+            self._state["managed_downloads"] = []
+            self._save()
 
     def remove_history_entry(self, info_hash: str) -> dict[str, Any] | None:
         """Удаляет запись из истории просмотров и возвращает удалённый словарь."""
-        key = _normalize_history_key(info_hash)
-        removed = self._state["history"].pop(key, None)
-        if removed is not None:
-            self._save()
-            return dict(removed)
-        return None
+        with self._lock:
+            key = _normalize_history_key(info_hash)
+            removed = self._state["history"].pop(key, None)
+            if removed is not None:
+                self._save()
+                return dict(removed)
+            return None
 
     def save_torrent_copy(self, info_hash: str, raw_bytes: bytes) -> Path:
         """Сохраняет копию .torrent-файла в data/torrents для повторного запуска из истории."""
-        key = _normalize_history_key(info_hash)
-        self.torrents_dir.mkdir(parents=True, exist_ok=True)
-        target = self.torrents_dir / f"{key}.torrent"
-        tmp_path = target.with_suffix(".torrent.tmp")
-        tmp_path.write_bytes(raw_bytes)
-        os.replace(tmp_path, target)
-        return target
+        with self._lock:
+            key = _normalize_history_key(info_hash)
+            self.torrents_dir.mkdir(parents=True, exist_ok=True)
+            target = self.torrents_dir / f"{key}.torrent"
+            tmp_path = self.torrents_dir / f".{key}.{os.getpid()}.{threading.get_ident()}.torrent.tmp"
+            try:
+                tmp_path.write_bytes(raw_bytes)
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp_path, target)
+                        break
+                    except PermissionError:
+                        if attempt >= 2:
+                            raise
+                        time.sleep(0.01)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            return target
 
     def resolve_torrent_copy(self, entry: dict[str, Any]) -> Path | None:
         """Находит существующий .torrent-файл по записи истории."""
-        candidates: list[str] = []
-        if entry.get("torrent_file_path"):
-            candidates.append(str(entry["torrent_file_path"]))
-        if entry.get("info_hash") and not str(entry["info_hash"]).lower().startswith("local:"):
-            candidates.append(str(self.torrents_dir / f"{_normalize_history_key(str(entry['info_hash']))}.torrent"))
-        src = str(entry.get("magnet_or_source") or "")
-        if src and not src.lower().startswith("magnet:") and src.lower().endswith(".torrent"):
-            candidates.append(src)
-        for cand in candidates:
-            p = Path(cand)
-            if p.is_file():
-                return p
-        return None
+        with self._lock:
+            candidates: list[str] = []
+            if entry.get("torrent_file_path"):
+                candidates.append(str(entry["torrent_file_path"]))
+            if entry.get("info_hash") and not str(entry["info_hash"]).lower().startswith("local:"):
+                candidates.append(str(self.torrents_dir / f"{_normalize_history_key(str(entry['info_hash']))}.torrent"))
+            src = str(entry.get("magnet_or_source") or "")
+            if src and not src.lower().startswith("magnet:") and src.lower().endswith(".torrent"):
+                candidates.append(src)
+            for cand in candidates:
+                p = Path(cand)
+                if p.is_file():
+                    return p
+            return None
 
     def get_history(self) -> list[dict[str, Any]]:
-        items = list(self._state["history"].values())
-        items.sort(key=lambda item: float(item.get("updated_at", 0)), reverse=True)
-        return items[:25]
+        with self._lock:
+            items = list(self._state["history"].values())
+            items.sort(key=lambda item: float(item.get("updated_at", 0)), reverse=True)
+            return [dict(it) for it in items[:25]]
 
     def get_progress(self, info_hash: str) -> dict[str, Any] | None:
-        entry = self._state["history"].get(_normalize_history_key(info_hash))
-        return dict(entry) if entry else None
+        with self._lock:
+            entry = self._state["history"].get(_normalize_history_key(info_hash))
+            return dict(entry) if entry else None
 
     def get_episode_progress(self, info_hash: str, episode_file_index: int) -> dict[str, Any] | None:
         """Возвращает сохранённый прогресс конкретной серии (с откатом на старый формат)."""
-        entry = self._state["history"].get(_normalize_history_key(info_hash))
-        if not entry:
+        with self._lock:
+            entry = self._state["history"].get(_normalize_history_key(info_hash))
+            if not entry:
+                return None
+            ep_key = str(int(episode_file_index))
+            episodes = entry.get("episodes")
+            if isinstance(episodes, dict) and isinstance(episodes.get(ep_key), dict):
+                return dict(episodes[ep_key])
+            if entry.get("episode_file_index") is not None and int(entry["episode_file_index"]) == int(episode_file_index):
+                return {
+                    "episode_file_index": int(episode_file_index),
+                    "episode_name": entry.get("episode_name"),
+                    "position_sec": entry.get("position_sec"),
+                    "duration_sec": entry.get("duration_sec"),
+                    "completed": bool(entry.get("completed", False)),
+                    "updated_at": entry.get("updated_at"),
+                }
             return None
-        ep_key = str(int(episode_file_index))
-        episodes = entry.get("episodes")
-        if isinstance(episodes, dict) and isinstance(episodes.get(ep_key), dict):
-            return dict(episodes[ep_key])
-        if entry.get("episode_file_index") is not None and int(entry["episode_file_index"]) == int(episode_file_index):
-            return {
-                "episode_file_index": int(episode_file_index),
-                "episode_name": entry.get("episode_name"),
-                "position_sec": entry.get("position_sec"),
-                "duration_sec": entry.get("duration_sec"),
-                "completed": bool(entry.get("completed", False)),
-                "updated_at": entry.get("updated_at"),
-            }
-        return None
 
     def get_resume_position(self, info_hash: str, episode_file_index: int | None = None) -> float:
         """Возвращает секунду для авто-продолжения (или 0.0)."""
-        if episode_file_index is not None:
-            ep_entry = self.get_episode_progress(info_hash, episode_file_index)
-            if not ep_entry:
+        with self._lock:
+            if episode_file_index is not None:
+                ep_entry = self.get_episode_progress(info_hash, episode_file_index)
+                if not ep_entry:
+                    return 0.0
+                return compute_resume_position(
+                    ep_entry.get("position_sec"),
+                    ep_entry.get("duration_sec"),
+                    bool(ep_entry.get("completed", False)),
+                )
+            entry = self.get_progress(info_hash)
+            if not entry:
                 return 0.0
             return compute_resume_position(
-                ep_entry.get("position_sec"),
-                ep_entry.get("duration_sec"),
-                bool(ep_entry.get("completed", False)),
+                entry.get("position_sec"),
+                entry.get("duration_sec"),
+                bool(entry.get("completed", False)),
             )
-        entry = self.get_progress(info_hash)
-        if not entry:
-            return 0.0
-        return compute_resume_position(
-            entry.get("position_sec"),
-            entry.get("duration_sec"),
-            bool(entry.get("completed", False)),
-        )
 
     def update_progress(
         self,
@@ -320,96 +361,98 @@ class StateStore:
     ) -> dict[str, Any]:
         key = _normalize_history_key(info_hash)
         now = time.time()
-        existing = dict(self._state["history"].get(key, {}))
-        existing["info_hash"] = key
-        if name:
-            existing["name"] = name
-        if magnet_or_source:
-            existing["magnet_or_source"] = magnet_or_source
-        if source_kind:
-            existing["source_kind"] = source_kind
-        elif not existing.get("source_kind"):
-            src_val = str(existing.get("magnet_or_source") or "")
-            if key.startswith("local:"):
-                existing["source_kind"] = "local"
-            elif src_val.lower().startswith("magnet:"):
-                existing["source_kind"] = "magnet"
-            elif torrent_file_path or src_val.lower().endswith(".torrent"):
-                existing["source_kind"] = "torrent_file"
-        if torrent_file_path:
-            existing["torrent_file_path"] = torrent_file_path
-        if audio_wish is not None:
-            existing["audio_wish"] = audio_wish
-        if sub_wish is not None:
-            existing["sub_wish"] = sub_wish
+        with self._lock:
+            existing = dict(self._state["history"].get(key, {}))
+            existing["info_hash"] = key
+            if name:
+                existing["name"] = name
+            if magnet_or_source:
+                existing["magnet_or_source"] = magnet_or_source
+            if source_kind:
+                existing["source_kind"] = source_kind
+            elif not existing.get("source_kind"):
+                src_val = str(existing.get("magnet_or_source") or "")
+                if key.startswith("local:"):
+                    existing["source_kind"] = "local"
+                elif src_val.lower().startswith("magnet:"):
+                    existing["source_kind"] = "magnet"
+                elif torrent_file_path or src_val.lower().endswith(".torrent"):
+                    existing["source_kind"] = "torrent_file"
+            if torrent_file_path:
+                existing["torrent_file_path"] = torrent_file_path
+            if audio_wish is not None:
+                existing["audio_wish"] = audio_wish
+            if sub_wish is not None:
+                existing["sub_wish"] = sub_wish
 
-        # Перед перезаписью верхнеуровневого указателя сохраняем предыдущую серию в episodes
-        # (важно для миграции старых записей state.json без поля episodes)
-        prev_ep_idx = existing.get("episode_file_index")
-        prev_pos = existing.get("position_sec")
-        if prev_ep_idx is not None and (prev_pos is not None or existing.get("completed") is not None):
-            raw_prev_eps = existing.get("episodes")
-            prev_eps = dict(raw_prev_eps) if isinstance(raw_prev_eps, dict) else {}
-            prev_key = str(int(prev_ep_idx))
-            if prev_key not in prev_eps:
-                migrated: dict[str, Any] = {
-                    "episode_file_index": int(prev_ep_idx),
-                    "updated_at": existing.get("updated_at", now),
-                }
-                if existing.get("episode_name") is not None:
-                    migrated["episode_name"] = existing.get("episode_name")
-                if prev_pos is not None:
-                    migrated["position_sec"] = prev_pos
-                if existing.get("duration_sec") is not None:
-                    migrated["duration_sec"] = existing.get("duration_sec")
-                if existing.get("completed") is not None:
-                    migrated["completed"] = bool(existing.get("completed"))
-                prev_eps[prev_key] = migrated
-                existing["episodes"] = prev_eps
+            # Перед перезаписью верхнеуровневого указателя сохраняем предыдущую серию в episodes
+            # (важно для миграции старых записей state.json без поля episodes)
+            prev_ep_idx = existing.get("episode_file_index")
+            prev_pos = existing.get("position_sec")
+            if prev_ep_idx is not None and (prev_pos is not None or existing.get("completed") is not None):
+                raw_prev_eps = existing.get("episodes")
+                prev_eps = dict(raw_prev_eps) if isinstance(raw_prev_eps, dict) else {}
+                prev_key = str(int(prev_ep_idx))
+                if prev_key not in prev_eps:
+                    migrated: dict[str, Any] = {
+                        "episode_file_index": int(prev_ep_idx),
+                        "updated_at": existing.get("updated_at", now),
+                    }
+                    if existing.get("episode_name") is not None:
+                        migrated["episode_name"] = existing.get("episode_name")
+                    if prev_pos is not None:
+                        migrated["position_sec"] = prev_pos
+                    if existing.get("duration_sec") is not None:
+                        migrated["duration_sec"] = existing.get("duration_sec")
+                    if existing.get("completed") is not None:
+                        migrated["completed"] = bool(existing.get("completed"))
+                    prev_eps[prev_key] = migrated
+                    existing["episodes"] = prev_eps
 
-        # Обновляем верхнеуровневый указатель на последнюю серию и позицию
-        if episode_file_index is not None:
-            existing["episode_file_index"] = int(episode_file_index)
-        if episode_name is not None:
-            existing["episode_name"] = episode_name
-        if position_sec is not None:
-            existing["position_sec"] = max(0.0, round(float(position_sec), 2))
-        if duration_sec is not None and duration_sec > 0:
-            existing["duration_sec"] = round(float(duration_sec), 2)
-
-        resolved_completed = completed
-        if resolved_completed is None and position_sec is not None:
-            eff_dur = duration_sec if (duration_sec is not None and duration_sec > 0) else existing.get("duration_sec")
-            resolved_completed = is_position_completed(position_sec, eff_dur)
-        if resolved_completed is not None:
-            existing["completed"] = bool(resolved_completed)
-
-        # Отдельный прогресс по каждой серии внутри раздачи
-        if episode_file_index is not None and (position_sec is not None or resolved_completed is not None or episode_name is not None):
-            raw_episodes = existing.get("episodes")
-            episodes = dict(raw_episodes) if isinstance(raw_episodes, dict) else {}
-            ep_key = str(int(episode_file_index))
-            ep_data = dict(episodes.get(ep_key, {}))
-            ep_data["episode_file_index"] = int(episode_file_index)
+            # Обновляем верхнеуровневый указатель на последнюю серию и позицию
+            if episode_file_index is not None:
+                existing["episode_file_index"] = int(episode_file_index)
             if episode_name is not None:
-                ep_data["episode_name"] = episode_name
+                existing["episode_name"] = episode_name
             if position_sec is not None:
-                ep_data["position_sec"] = max(0.0, round(float(position_sec), 2))
+                existing["position_sec"] = max(0.0, round(float(position_sec), 2))
             if duration_sec is not None and duration_sec > 0:
-                ep_data["duration_sec"] = round(float(duration_sec), 2)
+                existing["duration_sec"] = round(float(duration_sec), 2)
+
+            resolved_completed = completed
+            if resolved_completed is None and position_sec is not None:
+                eff_dur = duration_sec if (duration_sec is not None and duration_sec > 0) else existing.get("duration_sec")
+                resolved_completed = is_position_completed(position_sec, eff_dur)
             if resolved_completed is not None:
-                ep_data["completed"] = bool(resolved_completed)
-            ep_data["updated_at"] = now
-            episodes[ep_key] = ep_data
-            existing["episodes"] = episodes
+                existing["completed"] = bool(resolved_completed)
 
-        existing["updated_at"] = now
+            # Отдельный прогресс по каждой серии внутри раздачи
+            if episode_file_index is not None and (position_sec is not None or resolved_completed is not None or episode_name is not None):
+                raw_episodes = existing.get("episodes")
+                episodes = dict(raw_episodes) if isinstance(raw_episodes, dict) else {}
+                ep_key = str(int(episode_file_index))
+                ep_data = dict(episodes.get(ep_key, {}))
+                ep_data["episode_file_index"] = int(episode_file_index)
+                if episode_name is not None:
+                    ep_data["episode_name"] = episode_name
+                if position_sec is not None:
+                    ep_data["position_sec"] = max(0.0, round(float(position_sec), 2))
+                if duration_sec is not None and duration_sec > 0:
+                    ep_data["duration_sec"] = round(float(duration_sec), 2)
+                if resolved_completed is not None:
+                    ep_data["completed"] = bool(resolved_completed)
+                ep_data["updated_at"] = now
+                episodes[ep_key] = ep_data
+                existing["episodes"] = episodes
 
-        self._state["history"][key] = existing
-        self._save()
-        return dict(existing)
+            existing["updated_at"] = now
+
+            self._state["history"][key] = existing
+            self._save()
+            return dict(existing)
 
     def get_download_dir(self) -> Path:
-        path = Path(self._state["settings"]["download_dir"])
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        with self._lock:
+            path = Path(self._state["settings"]["download_dir"])
+            path.mkdir(parents=True, exist_ok=True)
+            return path

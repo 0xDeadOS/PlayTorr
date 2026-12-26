@@ -1307,6 +1307,7 @@ local function on_mouse_down(btn, mx, my)
             send_action("seek-rel", 10)
         elseif b.id == "go-home" then
             open_menu = nil
+            drawer_open = false
             send_action("go-home")
         elseif b.id == "open-settings" then
             open_menu = nil
@@ -1476,6 +1477,9 @@ local function on_mouse_wheel(dir, mx, my)
     end
     local nv = math.max(0, math.min(130, volume + (dir > 0 and 5 or -5)))
     mp.set_property_number("volume", nv)
+    if dir > 0 and nv > 0 and muted then
+        mp.set_property_bool("mute", false)
+    end
     mp.osd_message(string.format("Громкость: %d%%", math.floor(nv + 0.5)), 1.0)
     bump_visibility()
 end
@@ -1484,6 +1488,11 @@ local function on_mouse_leave()
     last_mouse_x, last_mouse_y = -1, -1
     mouse_over_ui = false
     vol_dragging = false
+    if seeking then
+        seeking = false
+        seek_precise_mode = false
+        render()
+    end
     if can_auto_hide() then
         if hide_timer then
             hide_timer:kill()
@@ -1541,6 +1550,13 @@ mp.register_script_message("tvp-cmd", function(cmd)
         else
             send_action("exit-fullscreen")
         end
+    elseif cmd == "reset-ui" then
+        open_menu = nil
+        drawer_open = false
+        seeking = false
+        seek_precise_mode = false
+        vol_dragging = false
+        render()
     end
 end)
 
@@ -1591,6 +1607,9 @@ mp.add_forced_key_binding("l", "tvp-l", function() send_action("seek-rel", 10) e
 mp.add_forced_key_binding("UP", "tvp-up", function()
     local nv = math.min(130, volume + 5)
     mp.set_property_number("volume", nv)
+    if nv > 0 and muted then
+        mp.set_property_bool("mute", false)
+    end
     mp.osd_message(string.format("Громкость: %d%%", math.floor(nv + 0.5)), 1.0)
 end)
 mp.add_forced_key_binding("DOWN", "tvp-down", function()
@@ -1601,6 +1620,16 @@ end)
 mp.add_forced_key_binding("m", "tvp-mute", function() mp.command("cycle mute") end)
 mp.add_forced_key_binding("f", "tvp-fs", function() send_action("toggle-fullscreen") end)
 mp.add_forced_key_binding("F11", "tvp-f11", function() send_action("toggle-fullscreen") end)
+mp.add_forced_key_binding("Alt+ENTER", "tvp-alt-enter", function() send_action("toggle-fullscreen") end)
+mp.add_forced_key_binding("Alt+KP_ENTER", "tvp-alt-kp-enter", function() send_action("toggle-fullscreen") end)
+for d = 0, 9 do
+    mp.add_forced_key_binding(tostring(d), "tvp-digit-" .. tostring(d), function()
+        if duration > 0 then
+            send_action("seek", string.format("%.2f", duration * (d / 10)))
+            mp.osd_message(string.format("%d%%", d * 10), 1.0)
+        end
+    end)
+end
 mp.add_forced_key_binding("ESC", "tvp-esc", function()
     if open_menu then
         open_menu = nil
@@ -1626,10 +1655,48 @@ mp.add_forced_key_binding("e", "tvp-ep-list", function()
     drawer_open = not drawer_open
     bump_visibility()
 end)
-mp.add_forced_key_binding("h", "tvp-home", function() send_action("go-home") end)
+mp.add_forced_key_binding("h", "tvp-home", function()
+    open_menu = nil
+    drawer_open = false
+    send_action("go-home")
+end)
 mp.add_forced_key_binding("z", "tvp-sub-dec", function() send_action("sub-delay-delta", -0.1) end)
 mp.add_forced_key_binding("x", "tvp-sub-inc", function() send_action("sub-delay-delta", 0.1) end)
 mp.add_forced_key_binding("s", "tvp-shot", function() send_action("screenshot") end)
 mp.add_forced_key_binding("i", "tvp-info", function() send_action("media-info") end)
+
+-- Дублирование основных хоткеев для русской раскладки (ЙЦУКЕН)
+local RU_BINDINGS = {
+    {"л", "tvp-ru-k", function() mp.command("cycle pause") end},
+    {"ь", "tvp-ru-m", function() mp.command("cycle mute") end},
+    {"а", "tvp-ru-f", function() send_action("toggle-fullscreen") end},
+    {"т", "tvp-ru-n", function() send_action("next-ep") end},
+    {"з", "tvp-ru-p", function() send_action("prev-ep") end},
+    {"с", "tvp-ru-c", function() send_action("toggle-subs") end},
+    {"у", "tvp-ru-e", function()
+        open_menu = nil
+        drawer_open = not drawer_open
+        bump_visibility()
+    end},
+    {"р", "tvp-ru-h", function()
+        open_menu = nil
+        drawer_open = false
+        send_action("go-home")
+    end},
+    {"я", "tvp-ru-z", function() send_action("sub-delay-delta", -0.1) end},
+    {"ч", "tvp-ru-x", function() send_action("sub-delay-delta", 0.1) end},
+    {"ы", "tvp-ru-s", function() send_action("screenshot") end},
+    {"ш", "tvp-ru-i", function() send_action("media-info") end},
+    {"о", "tvp-ru-j", function() send_action("seek-rel", -10) end},
+    {"д", "tvp-ru-l", function() send_action("seek-rel", 10) end},
+    {"х", "tvp-ru-lb", function() send_action("prev-chapter") end},
+    {"ъ", "tvp-ru-rb", function() send_action("next-chapter") end},
+    {"б", "tvp-ru-comma", function() mp.command("frame-back-step") end},
+    {"ю", "tvp-ru-dot", function() mp.command("frame-step") end},
+    {"Ctrl+я", "tvp-ru-undo", function() send_action("undo-seek") end},
+}
+for _, bind in ipairs(RU_BINDINGS) do
+    pcall(mp.add_forced_key_binding, bind[1], bind[2], bind[3])
+end
 
 render()

@@ -256,11 +256,12 @@ class TorrentManager:
         self._cursor_piece: int = 0
         self._open_pieces: dict[int, int] = {}
         self._deadline_pieces: set[int] = set()
+        self._pinned_pieces: dict[int, int] = {}
         self._preferred_file_index: int | None = None
         self._auto_select_on_metadata: bool = True
         self._last_window_update: float = 0.0
         self._seeding_enabled: bool = False
-        self._upload_limited: bool = False
+        self._current_upload_limit: int | None = None
         self._uploads_blocked: bool = False
         self._prefetch_active_episode_index: int | None = None
         self._metadata_ready_event = asyncio.Event()
@@ -440,20 +441,23 @@ class TorrentManager:
         except Exception:
             pass
 
+    def _apply_upload_rate_limit(self, limit_bps: int) -> None:
+        limit_val = int(limit_bps)
+        if self._current_upload_limit != limit_val:
+            self._session.apply_settings({"upload_rate_limit": limit_val})
+            self._current_upload_limit = limit_val
+
     def set_seeding_enabled(self, enabled: bool) -> None:
         self._seeding_enabled = bool(enabled)
         try:
             if self._seeding_enabled:
-                self._session.apply_settings({"upload_rate_limit": 0})
-                self._upload_limited = False
+                self._apply_upload_rate_limit(0)
                 self._apply_max_uploads(False)
             elif not self._open_pieces:
-                self._session.apply_settings({"upload_rate_limit": 1024})
-                self._upload_limited = True
+                self._apply_upload_rate_limit(1024)
                 self._apply_max_uploads(True)
             else:
-                self._session.apply_settings({"upload_rate_limit": UPLOAD_LIMIT_WHILE_DOWNLOADING})
-                self._upload_limited = True
+                self._apply_upload_rate_limit(UPLOAD_LIMIT_WHILE_DOWNLOADING)
                 self._apply_max_uploads(False)
         except Exception:
             pass
@@ -461,18 +465,13 @@ class TorrentManager:
     def _sync_upload_limit(self, has_active_downloads: bool) -> None:
         try:
             if self._seeding_enabled:
-                if self._upload_limited:
-                    self._session.apply_settings({"upload_rate_limit": 0})
-                    self._upload_limited = False
+                self._apply_upload_rate_limit(0)
                 self._apply_max_uploads(False)
             elif has_active_downloads:
-                self._session.apply_settings({"upload_rate_limit": UPLOAD_LIMIT_WHILE_DOWNLOADING})
-                self._upload_limited = True
+                self._apply_upload_rate_limit(UPLOAD_LIMIT_WHILE_DOWNLOADING)
                 self._apply_max_uploads(False)
             else:
-                if not self._upload_limited:
-                    self._session.apply_settings({"upload_rate_limit": 1024})
-                    self._upload_limited = True
+                self._apply_upload_rate_limit(1024)
                 self._apply_max_uploads(True)
         except Exception:
             pass
@@ -657,6 +656,7 @@ class TorrentManager:
         self._cursor_piece = 0
         self._open_pieces.clear()
         self._deadline_pieces.clear()
+        self._pinned_pieces.clear()
         self._preferred_file_index = None
         self._auto_select_on_metadata = True
         self._prefetch_active_episode_index = None
@@ -1013,6 +1013,7 @@ class TorrentManager:
 
         self._open_pieces.clear()
         self._deadline_pieces.clear()
+        self._pinned_pieces.clear()
         self._handle.clear_piece_deadlines()
 
         # Служебные границы заголовка (до ~4 МБ) и хвоста (до ~2 МБ, индекс Cues/moov)
@@ -1193,6 +1194,18 @@ class TorrentManager:
             out.append([round(max(0.0, min(1.0, ta / duration)), 4), round(max(0.0, min(1.0, tb / duration)), 4)])
         return out
 
+    def _pin_pieces(self, pieces: list[int]) -> None:
+        for p in pieces:
+            self._pinned_pieces[p] = self._pinned_pieces.get(p, 0) + 1
+
+    def _unpin_pieces(self, pieces: list[int]) -> None:
+        for p in pieces:
+            rem = self._pinned_pieces.get(p, 0) - 1
+            if rem <= 0:
+                self._pinned_pieces.pop(p, None)
+            else:
+                self._pinned_pieces[p] = rem
+
     def _apply_sliding_window(self, start_piece: int, force_clear: bool = False) -> None:
         if not self._handle or not self._torrent_info or self._active_file_index is None:
             return
@@ -1295,6 +1308,15 @@ class TorrentManager:
                     if prefetched_any:
                         self._prefetch_active_episode_index = next_idx
 
+        # Защищаем активные probe-, индекс- и субтитровые куски от сброса в _maintenance_loop
+        num_pieces_total = int(self._torrent_info.num_pieces())
+        for p, cnt in list(self._pinned_pieces.items()):
+            if cnt <= 0 or not (0 <= p < num_pieces_total) or self._handle.have_piece(p):
+                self._pinned_pieces.pop(p, None)
+                continue
+            desired[p] = 7
+            deadlines[p] = 0
+
         # Применяем дифф: всё за пределами фронта сбрасываем строго в 0 (dont_download)
         for p in list(self._open_pieces.keys()):
             if self._handle.have_piece(p):
@@ -1362,13 +1384,20 @@ class TorrentManager:
         loop = asyncio.get_running_loop()
         key = (self._info_hash, piece_idx)
         fut: asyncio.Future[bytes] = loop.create_future()
-        self._pending_reads.setdefault(key, []).append(fut)
+        waiters = self._pending_reads.setdefault(key, [])
+        is_first = len(waiters) == 0
+        waiters.append(fut)
 
-        try:
-            self._handle.read_piece(piece_idx)
-        except Exception as exc:
-            self._pending_reads.pop(key, None)
-            raise RuntimeError(f"Ошибка вызова read_piece({piece_idx}): {exc}") from exc
+        if is_first:
+            try:
+                self._handle.read_piece(piece_idx)
+            except Exception as exc:
+                failed = self._pending_reads.pop(key, [])
+                err = RuntimeError(f"Ошибка вызова read_piece({piece_idx}): {exc}")
+                for w in failed:
+                    if w is not fut and not w.done():
+                        w.set_exception(err)
+                raise err from exc
 
         try:
             return await asyncio.wait_for(fut, timeout=4.0)
@@ -1377,6 +1406,8 @@ class TorrentManager:
             waiters = self._pending_reads.get(key, [])
             if fut in waiters:
                 waiters.remove(fut)
+            if not waiters:
+                self._pending_reads.pop(key, None)
             if file_index is not None and self._handle.have_piece(piece_idx):
                 data = await self._fallback_disk_piece_read(piece_idx)
                 if data is not None:
@@ -1438,6 +1469,8 @@ class TorrentManager:
         is_tail_index_read = pos >= tail_read_threshold and self._cursor_piece < self._tail_start_piece - 2
 
         is_main_stream = (not is_probe) and (not is_head_index_read) and (not is_tail_index_read)
+        end_req_piece = int(ti.map_file(file_index, end_offset, 1).piece)
+        max_ahead_piece = self._active_last_piece if is_main_stream else end_req_piece
         my_gen = self._stream_generation
         if is_main_stream:
             self.update_playback_cursor(file_index, pos)
@@ -1461,28 +1494,36 @@ class TorrentManager:
                     if is_main_stream and self._stream_generation != my_gen:
                         return
                     # Мгновенный приоритет запрошенному куску и нескольким следующим
+                    burst_pieces = [piece_idx]
                     self._handle.piece_priority(piece_idx, 7)
                     self._open_pieces[piece_idx] = 7
                     self._handle.set_piece_deadline(piece_idx, 0)
                     self._deadline_pieces.add(piece_idx)
                     for step in range(1, 4):
                         next_p = piece_idx + step
-                        if next_p <= self._active_last_piece and not self._handle.have_piece(next_p):
+                        if next_p <= max_ahead_piece and not self._handle.have_piece(next_p):
+                            burst_pieces.append(next_p)
                             self._handle.piece_priority(next_p, 7)
                             self._open_pieces[next_p] = 7
                             self._handle.set_piece_deadline(next_p, step * 60)
                             self._deadline_pieces.add(next_p)
 
-                    # Ждём загрузки нужного куска
-                    wait_start = time.monotonic()
-                    while not self._handle.have_piece(piece_idx):
-                        if not self._running or not self._handle or self._info_hash != active_hash:
-                            return
-                        if is_main_stream and self._stream_generation != my_gen:
-                            return
-                        if time.monotonic() - wait_start > 180:
-                            raise RuntimeError(f"Превышено время ожидания куска {piece_idx}")
-                        await asyncio.sleep(0.08)
+                    # Ждём загрузки нужного куска (закрепляя probe/индекс/субтитровые куски от сброса)
+                    if not is_main_stream:
+                        self._pin_pieces(burst_pieces)
+                    try:
+                        wait_start = time.monotonic()
+                        while not self._handle.have_piece(piece_idx):
+                            if not self._running or not self._handle or self._info_hash != active_hash:
+                                return
+                            if is_main_stream and self._stream_generation != my_gen:
+                                return
+                            if time.monotonic() - wait_start > 180:
+                                raise RuntimeError(f"Превышено время ожидания куска {piece_idx}")
+                            await asyncio.sleep(0.08)
+                    finally:
+                        if not is_main_stream:
+                            self._unpin_pieces(burst_pieces)
 
                 piece_data = await self.read_piece_bytes(piece_idx, file_index=file_index, file_offset=pos)
 
