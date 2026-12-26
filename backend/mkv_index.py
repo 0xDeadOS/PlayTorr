@@ -59,9 +59,46 @@ def _uint(data: bytes, start: int, size: int) -> int:
     return int.from_bytes(data[start : start + size], "big")
 
 
+def parse_seekhead_entries(data: bytes) -> list[tuple[int, int]]:
+    """Разбирает элемент SeekHead (или его тело) и возвращает список (seek_id, seek_pos)."""
+    entries: list[tuple[int, int]] = []
+    scan_start = 0
+    scan_end = len(data)
+    for eid, ds, size in _iter_elements(data, 0, len(data)):
+        if eid == ID_SEEKHEAD:
+            scan_start = ds
+            scan_end = min(len(data), ds + size)
+            break
+    for sid, sds, ssize in _iter_elements(data, scan_start, scan_end):
+        if sid != ID_SEEK:
+            continue
+        seek_id = None
+        seek_pos = None
+        for cid, cds, csize in _iter_elements(data, sds, min(sds + ssize, scan_end)):
+            if cid == ID_SEEKID:
+                seek_id = _uint(data, cds, csize)
+            elif cid == ID_SEEKPOS:
+                seek_pos = _uint(data, cds, csize)
+        if seek_id is not None and seek_pos is not None:
+            entries.append((seek_id, seek_pos))
+    return entries
+
+
+def parse_info_timescale(data: bytes) -> int | None:
+    """Разбирает элемент Info и возвращает TimecodeScale (или None)."""
+    for eid, ds, size in _iter_elements(data, 0, len(data)):
+        if eid == ID_INFO:
+            for cid, cds, csize in _iter_elements(data, ds, min(len(data), ds + size)):
+                if cid == ID_TIMESCALE:
+                    val = _uint(data, cds, csize)
+                    return val or None
+    return None
+
+
 def parse_segment_head(data: bytes) -> dict | None:
-    """Ищет начало данных Segment, TimecodeScale и позицию Cues (относительно Segment)."""
+    """Ищет начало данных Segment, TimecodeScale, Cues и ссылки на вторичные SeekHead/Info."""
     seg_start = None
+    seg_end = len(data)
     for eid, ds, size in _iter_elements(data, 0, len(data)):
         if eid == ID_SEGMENT:
             seg_start = ds
@@ -72,27 +109,62 @@ def parse_segment_head(data: bytes) -> dict | None:
 
     timescale = 1_000_000
     cues_rel: int | None = None
+    seekhead_rels: list[int] = []
+    info_rel: int | None = None
+    has_info = False
     for eid, ds, size in _iter_elements(data, seg_start, seg_end):
         if eid == ID_CLUSTER:
             break
         if eid == ID_SEEKHEAD:
-            for sid, sds, ssize in _iter_elements(data, ds, min(ds + size, len(data))):
-                if sid != ID_SEEK:
-                    continue
-                seek_id = None
-                seek_pos = None
-                for cid, cds, csize in _iter_elements(data, sds, min(sds + ssize, len(data))):
-                    if cid == ID_SEEKID:
-                        seek_id = _uint(data, cds, csize)
-                    elif cid == ID_SEEKPOS:
-                        seek_pos = _uint(data, cds, csize)
-                if seek_id == ID_CUES and seek_pos is not None:
+            sh_end = min(ds + size, len(data))
+            for seek_id, seek_pos in parse_seekhead_entries(data[ds:sh_end]):
+                if seek_id == ID_CUES:
                     cues_rel = seek_pos
+                elif seek_id == ID_SEEKHEAD:
+                    if seek_pos not in seekhead_rels:
+                        seekhead_rels.append(seek_pos)
+                elif seek_id == ID_INFO and info_rel is None:
+                    info_rel = seek_pos
         elif eid == ID_INFO:
+            has_info = True
             for cid, cds, csize in _iter_elements(data, ds, min(ds + size, len(data))):
                 if cid == ID_TIMESCALE:
                     timescale = _uint(data, cds, csize) or timescale
-    return {"segment_start": seg_start, "timescale": timescale, "cues_rel": cues_rel}
+    return {
+        "segment_start": seg_start,
+        "timescale": timescale,
+        "cues_rel": cues_rel,
+        "seekhead_rels": seekhead_rels,
+        "info_rel": info_rel,
+        "has_info": has_info,
+    }
+
+
+def find_cues_in_tail(data: bytes, tail_start_offset: int, segment_start: int) -> int | None:
+    """Ищет элемент Cues (0x1C53BB6B) в хвосте файла и возвращает его абсолютный офсет."""
+    sig = b"\x1c\x53\xbb\x6b"
+    pos = 0
+    while True:
+        idx = data.find(sig, pos)
+        if idx < 0:
+            return None
+        abs_off = tail_start_offset + idx
+        if abs_off >= segment_start:
+            hs = element_header_size(data[idx:])
+            if hs is not None:
+                hdr_len, body_len = hs
+                if body_len > 0 and idx + hdr_len < len(data):
+                    probe_end = min(len(data), idx + hdr_len + body_len)
+                    # Убеждаемся, что внутри действительно есть хотя бы один валидный CuePoint
+                    has_cuepoint = False
+                    for pid, _pds, psize in _iter_elements(data, idx + hdr_len, probe_end):
+                        if pid == ID_CUEPOINT and psize > 0:
+                            has_cuepoint = True
+                            break
+                        break
+                    if has_cuepoint:
+                        return abs_off
+        pos = idx + 1
 
 
 def element_header_size(data: bytes) -> tuple[int, int] | None:

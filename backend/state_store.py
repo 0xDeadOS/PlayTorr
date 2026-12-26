@@ -96,6 +96,11 @@ class StateStore:
                 "window_x": None,
                 "window_y": None,
                 "last_open_dir": "",
+                "cache_quota_gb": 0,
+                "download_limit_kbps": 0,
+                "upload_limit_kbps": 0,
+                "preferred_audio_langs": "",
+                "preferred_sub_langs": "",
             },
             "history": {},
             "managed_downloads": [],
@@ -120,12 +125,68 @@ class StateStore:
                 state["managed_downloads"] = [
                     str(p) for p in parsed["managed_downloads"] if isinstance(p, str) and p.strip()
                 ]
+            migrated = self._migrate_legacy_dist_paths(state)
             # Убедимся, что папка загрузок существует
             dl_dir = Path(state["settings"]["download_dir"])
             dl_dir.mkdir(parents=True, exist_ok=True)
+            if migrated:
+                self._save_dict(state)
             return state
         except (OSError, json.JSONDecodeError):
             return self._default_state()
+
+    def _migrate_legacy_dist_paths(self, state: dict[str, Any]) -> bool:
+        """Автоматически обновляет пути dist/TorrentVideoP -> dist/PlayTorr после переименования сборки."""
+        new_root = self.default_download_dir.parent
+        if new_root.name.lower() != "playtorr" or self.data_dir.parent != new_root:
+            return False
+        legacy_root = new_root.parent / "TorrentVideoP"
+        pairs = (
+            (legacy_root / "downloads", self.default_download_dir),
+            (legacy_root / "data", self.data_dir),
+        )
+
+        def _remap(raw: str) -> str:
+            if not raw:
+                return raw
+            norm_raw = os.path.normcase(str(Path(raw)))
+            for old_dir, new_dir in pairs:
+                norm_old = os.path.normcase(str(old_dir))
+                if norm_raw == norm_old:
+                    return str(new_dir)
+                prefix = norm_old + os.sep
+                if norm_raw.startswith(prefix):
+                    rel = str(Path(raw))[len(str(old_dir)) :].lstrip("\\/")
+                    return str(new_dir / rel)
+            return raw
+
+        changed = False
+        cur_dl = str(state["settings"].get("download_dir") or "")
+        new_dl = _remap(cur_dl)
+        if new_dl != cur_dl:
+            state["settings"]["download_dir"] = new_dl
+            changed = True
+
+        new_managed: list[str] = []
+        for raw in state.get("managed_downloads") or []:
+            mapped = _remap(str(raw))
+            if mapped != raw:
+                changed = True
+            new_managed.append(mapped)
+        if changed:
+            state["managed_downloads"] = new_managed
+
+        for entry in (state.get("history") or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            for field in ("managed_path", "torrent_file_path"):
+                val = entry.get(field)
+                if isinstance(val, str) and val:
+                    mapped = _remap(val)
+                    if mapped != val:
+                        entry[field] = mapped
+                        changed = True
+        return changed
 
     def _save_dict(self, data: dict[str, Any]) -> None:
         with self._lock:
@@ -171,6 +232,11 @@ class StateStore:
         window_x: int | None = None,
         window_y: int | None = None,
         last_open_dir: str | None = None,
+        cache_quota_gb: int | None = None,
+        download_limit_kbps: int | None = None,
+        upload_limit_kbps: int | None = None,
+        preferred_audio_langs: str | None = None,
+        preferred_sub_langs: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if download_dir is not None and download_dir.strip():
@@ -199,6 +265,16 @@ class StateStore:
                 self._state["settings"]["window_y"] = int(window_y)
             if last_open_dir is not None:
                 self._state["settings"]["last_open_dir"] = str(last_open_dir).strip()
+            if cache_quota_gb is not None:
+                self._state["settings"]["cache_quota_gb"] = max(0, int(cache_quota_gb))
+            if download_limit_kbps is not None:
+                self._state["settings"]["download_limit_kbps"] = max(0, int(download_limit_kbps))
+            if upload_limit_kbps is not None:
+                self._state["settings"]["upload_limit_kbps"] = max(0, int(upload_limit_kbps))
+            if preferred_audio_langs is not None:
+                self._state["settings"]["preferred_audio_langs"] = str(preferred_audio_langs).strip()
+            if preferred_sub_langs is not None:
+                self._state["settings"]["preferred_sub_langs"] = str(preferred_sub_langs).strip()
             self._save()
             return self.get_settings()
 
@@ -243,6 +319,26 @@ class StateStore:
         with self._lock:
             self._state["managed_downloads"] = []
             self._save()
+
+    def remove_managed_download(self, path: str | Path) -> None:
+        """Удаляет путь из managed_downloads и сбрасывает managed_path у записей истории (история сохраняется)."""
+        if not path:
+            return
+        with self._lock:
+            resolved = str(Path(path).resolve())
+            norm = os.path.normcase(resolved)
+            managed = [str(p) for p in (self._state.get("managed_downloads") or [])]
+            new_managed = [p for p in managed if os.path.normcase(p) != norm]
+            changed = len(new_managed) != len(managed)
+            if changed:
+                self._state["managed_downloads"] = new_managed
+            for entry in self._state["history"].values():
+                mp = entry.get("managed_path") if isinstance(entry, dict) else None
+                if mp and os.path.normcase(str(Path(str(mp)).resolve())) == norm:
+                    entry["managed_path"] = None
+                    changed = True
+            if changed:
+                self._save()
 
     def _cleanup_entry_meta_files_unlocked(self, key: str) -> None:
         if key.startswith("local:"):

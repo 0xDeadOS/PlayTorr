@@ -189,6 +189,45 @@ QProgressBar#cardProg::chunk {
     background: #f2f4f8;
     border-radius: 1px;
 }
+QProgressBar#quotaBar {
+    background: rgba(255,255,255,0.10);
+    border: none;
+    border-radius: 3px;
+    max-height: 6px;
+    min-height: 6px;
+}
+QProgressBar#quotaBar::chunk {
+    background: #38bdf8;
+    border-radius: 3px;
+}
+QComboBox, QSpinBox {
+    background: #0b0c0f;
+    color: #f2f4f8;
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 6px;
+    padding: 0 10px;
+    min-height: 32px;
+    font-size: 13px;
+}
+QComboBox:hover, QSpinBox:hover {
+    border-color: rgba(255,255,255,0.28);
+}
+QComboBox:focus, QSpinBox:focus {
+    border-color: rgba(255,255,255,0.42);
+    background: #0f1115;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+QComboBox QAbstractItemView {
+    background: #14161a;
+    color: #f2f4f8;
+    border: 1px solid rgba(255,255,255,0.18);
+    selection-background-color: rgba(56,189,248,0.28);
+    selection-color: #ffffff;
+    outline: none;
+}
 QScrollBar:vertical {
     background: transparent;
     width: 6px;

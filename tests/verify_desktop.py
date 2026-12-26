@@ -916,12 +916,179 @@ def test_exe_self_test() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _ebml_vint_size(n: int) -> bytes:
+    if n < 0x7F:
+        return bytes([0x80 | n])
+    if n < 0x3FFF:
+        return bytes([0x40 | (n >> 8), n & 0xFF])
+    raise ValueError(f"size too large for helper: {n}")
+
+
+def _ebml_elem(eid_bytes: bytes, body: bytes) -> bytes:
+    return eid_bytes + _ebml_vint_size(len(body)) + body
+
+
+def test_stage4_features() -> None:
+    """Проверяет Этап 4: сложный MKV (SeekHead chain + tail Cues), LRU-квоту, лимиты скорости и языки."""
+    import time as _time
+    from backend.mkv_index import (
+        ID_CUES,
+        ID_SEEKHEAD,
+        find_cues_in_tail,
+        parse_cues,
+        parse_seekhead_entries,
+        parse_segment_head,
+    )
+    from app import EmbeddedBackendServer, enforce_cache_quota
+    from backend.state_store import StateStore
+
+    # 1) Цепочка SeekHead -> SeekHead -> Cues
+    cues_body = (
+        _ebml_elem(b"\xbb", _ebml_elem(b"\xb3", (0).to_bytes(2, "big")) + _ebml_elem(b"\xb7", _ebml_elem(b"\xf1", (1000).to_bytes(2, "big"))))
+        + _ebml_elem(b"\xbb", _ebml_elem(b"\xb3", (5000).to_bytes(2, "big")) + _ebml_elem(b"\xb7", _ebml_elem(b"\xf1", (50000).to_bytes(2, "big"))))
+    )
+    cues_elem = _ebml_elem(b"\x1c\x53\xbb\x6b", cues_body)
+    sec_sh_seek = _ebml_elem(
+        b"\x4d\xbb",
+        _ebml_elem(b"\x53\xab", ID_CUES.to_bytes(4, "big")) + _ebml_elem(b"\x53\xac", (12345).to_bytes(2, "big")),
+    )
+    sec_sh_elem = _ebml_elem(b"\x11\x4d\x9b\x74", sec_sh_seek)
+    pri_sh_seek = _ebml_elem(
+        b"\x4d\xbb",
+        _ebml_elem(b"\x53\xab", ID_SEEKHEAD.to_bytes(4, "big")) + _ebml_elem(b"\x53\xac", (500).to_bytes(2, "big")),
+    )
+    pri_sh_elem = _ebml_elem(b"\x11\x4d\x9b\x74", pri_sh_seek)
+    info_elem = _ebml_elem(b"\x15\x49\xa9\x66", _ebml_elem(b"\x2a\xd7\xb1", (1_000_000).to_bytes(4, "big")))
+    mkv_head = _ebml_elem(b"\x18\x53\x80\x67", pri_sh_elem + info_elem + b"\x00" * 64)
+    seg_info = parse_segment_head(mkv_head)
+    assert seg_info is not None and seg_info["cues_rel"] is None
+    assert 500 in seg_info["seekhead_rels"], f"Не найдена ссылка на вторичный SeekHead: {seg_info}"
+    sh2_entries = parse_seekhead_entries(sec_sh_elem)
+    assert (ID_CUES, 12345) in sh2_entries, f"Вторичный SeekHead не содержит Cues: {sh2_entries}"
+
+    # 2) Поиск Cues в хвосте без SeekHead
+    tail_buf = b"\x00" * 128 + cues_elem + b"\x00" * 16
+    found_cues = find_cues_in_tail(tail_buf, tail_start_offset=1000, segment_start=100)
+    assert found_cues == 1128, f"find_cues_in_tail вернул {found_cues}"
+    pts = parse_cues(cues_elem, segment_start=100, timescale=1_000_000)
+    assert len(pts) == 2 and pts[1][0] == 5.0 and pts[1][1] == 50100, f"Неверные точки Cues: {pts}"
+
+    # 3) LRU-квота кэша + настройки скорости/языков + автовыбор дорожек
+    tmp = Path(tempfile.mkdtemp(prefix="tvp_stage4_"))
+    try:
+        dl = tmp / "dl"
+        dl.mkdir(parents=True, exist_ok=True)
+        store = StateStore(PROJECT_ROOT, data_dir=tmp / "data", download_dir=dl)
+        old_f = dl / "old_show.mkv"
+        new_f = dl / "active_show.mkv"
+        old_f.write_bytes(b"a" * 2048)
+        new_f.write_bytes(b"b" * 2048)
+        old_ih = "1" * 40
+        new_ih = "2" * 40
+        store.update_progress(old_ih, "OldShow", position_sec=100.0, duration_sec=600.0)
+        _time.sleep(0.02)
+        store.update_progress(new_ih, "ActiveShow", position_sec=200.0, duration_sec=600.0)
+        store.register_managed_download(old_f, info_hash=old_ih)
+        store.register_managed_download(new_f, info_hash=new_ih)
+        freed = enforce_cache_quota(store, resume_dir=tmp / "data" / "resume", active_info_hash=new_ih, quota_bytes_override=2500)
+        assert freed >= 2048, f"Ожидалось освобождение старой раздачи, freed={freed}"
+        assert not old_f.exists() and new_f.exists(), "Старая должна удалиться, активная — остаться"
+        assert store.get_progress(old_ih) is not None and store.get_progress(old_ih).get("position_sec") == 100.0
+
+        store.update_settings(
+            cache_quota_gb=50,
+            download_limit_kbps=4096,
+            upload_limit_kbps=512,
+            preferred_audio_langs="ukr, rus, eng",
+            preferred_sub_langs="rus, eng",
+        )
+        s = store.get_settings()
+        assert s["cache_quota_gb"] == 50 and s["download_limit_kbps"] == 4096 and s["upload_limit_kbps"] == 512
+
+        # Проверяем автомиграцию старых путей dist/TorrentVideoP -> dist/PlayTorr
+        import json as _json
+        mig_root = tmp / "dist"
+        new_data = mig_root / "PlayTorr" / "data"
+        new_dl = mig_root / "PlayTorr" / "downloads"
+        old_dl = mig_root / "TorrentVideoP" / "downloads"
+        old_data = mig_root / "TorrentVideoP" / "data"
+        new_data.mkdir(parents=True, exist_ok=True)
+        (new_data / "state.json").write_text(
+            _json.dumps(
+                {
+                    "settings": {"download_dir": str(old_dl)},
+                    "managed_downloads": [str(old_dl / "Show.mkv")],
+                    "history": {
+                        "a" * 40: {
+                            "info_hash": "a" * 40,
+                            "name": "Show",
+                            "managed_path": str(old_dl / "Show.mkv"),
+                            "torrent_file_path": str(old_data / "torrents" / f"{'a' * 40}.torrent"),
+                        }
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        mig_store = StateStore(PROJECT_ROOT, data_dir=new_data, download_dir=new_dl)
+        assert mig_store.get_settings()["download_dir"] == str(new_dl.resolve())
+        assert mig_store.get_managed_downloads() == [(new_dl / "Show.mkv").resolve()]
+        mig_hist = mig_store.get_progress("a" * 40)
+        assert mig_hist is not None
+        assert mig_hist["managed_path"] == str((new_dl / "Show.mkv").resolve())
+        assert mig_hist["torrent_file_path"] == str((new_data / "torrents" / f"{'a' * 40}.torrent").resolve())
+        assert not (mig_root / "TorrentVideoP").exists(), "Старая папка TorrentVideoP не должна создаваться"
+
+        # Проверяем set_speed_limits и _apply_track_wishes
+        backend = EmbeddedBackendServer(port=0, data_dir=tmp / "data", download_dir=dl)
+        backend.start()
+        try:
+            backend.call_sync(backend.torrent.set_speed_limits, 2048, 256)
+            assert backend.torrent._current_download_limit == 2048 * 1024
+
+            import os as _os
+            _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PySide6.QtWidgets import QApplication
+            from desktop.ui_main import MainWindow
+
+            app = QApplication.instance() or QApplication([])
+            win = MainWindow(backend)
+            picked_a: list[int] = []
+            picked_s: list[int] = []
+            win.mpv.set_audio = lambda tid: picked_a.append(int(tid))  # type: ignore[method-assign]
+            win.mpv.set_subtitle = lambda tid: picked_s.append(int(tid))  # type: ignore[method-assign]
+            win._source_key = "test_pref"
+            win._file_loaded_for_key = "test_pref"
+            win._audio_tracks = [
+                {"id": 1, "lang": "eng", "label": "English", "selected": True},
+                {"id": 2, "lang": "rus", "label": "Russian", "selected": False},
+            ]
+            win._sub_tracks = [
+                {"id": 1, "lang": "rus", "forced": True, "label": "Russian Forced", "selected": False},
+                {"id": 2, "lang": "rus", "forced": False, "label": "Russian Full", "selected": False},
+            ]
+            win._audio_wish = None
+            win._sub_wish = None
+            win._apply_track_wishes()
+            assert picked_a == [2], f"Ожидался автовыбор rus аудио (id=2), получено {picked_a}"
+            assert picked_s == [2], f"Ожидался автовыбор rus non-forced субтитров (id=2), получено {picked_s}"
+            win.close()
+            app.processEvents()
+        finally:
+            backend.shutdown()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("      OK: MKV SeekHead chain/tail Cues, LRU-квота, лимиты скорости и автовыбор языков работают")
+
+
 def main() -> int:
     test_smart_features()
     test_ui_geometry_and_icons()
     test_head_and_prefetch()
     test_mp4_index_and_local_playlist()
     test_auto_resume_and_history()
+    test_stage4_features()
     test_exe_self_test()
     print("[7/7] === ВСЕ DESKTOP-ПРОВЕРКИ УСПЕШНО ПРОЙДЕНЫ ===")
     return 0

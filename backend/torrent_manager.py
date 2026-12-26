@@ -15,7 +15,17 @@ from urllib.parse import parse_qs, urlparse
 
 import libtorrent as lt
 
-from backend.mkv_index import element_header_size, parse_cues, parse_segment_head
+from backend.mkv_index import (
+    ID_CUES,
+    ID_INFO,
+    ID_SEEKHEAD,
+    element_header_size,
+    find_cues_in_tail,
+    parse_cues,
+    parse_info_timescale,
+    parse_seekhead_entries,
+    parse_segment_head,
+)
 from backend.mp4_index import parse_mp4_time_index
 
 logger = logging.getLogger("torrentvideop.torrent")
@@ -261,6 +271,9 @@ class TorrentManager:
         self._auto_select_on_metadata: bool = True
         self._last_window_update: float = 0.0
         self._seeding_enabled: bool = False
+        self._download_limit_bps: int = 0
+        self._upload_limit_bps: int = 0
+        self._current_download_limit: int | None = None
         self._current_upload_limit: int | None = None
         self._uploads_blocked: bool = False
         self._prefetch_active_episode_index: int | None = None
@@ -441,23 +454,44 @@ class TorrentManager:
         except Exception:
             pass
 
+    def _apply_download_rate_limit(self, limit_bps: int) -> None:
+        limit_val = max(0, int(limit_bps))
+        if self._current_download_limit != limit_val:
+            self._session.apply_settings({"download_rate_limit": limit_val})
+            self._current_download_limit = limit_val
+
     def _apply_upload_rate_limit(self, limit_bps: int) -> None:
-        limit_val = int(limit_bps)
+        limit_val = max(0, int(limit_bps))
         if self._current_upload_limit != limit_val:
             self._session.apply_settings({"upload_rate_limit": limit_val})
             self._current_upload_limit = limit_val
+
+    def _effective_download_upload_limit(self) -> int:
+        if self._upload_limit_bps > 0:
+            return min(UPLOAD_LIMIT_WHILE_DOWNLOADING, self._upload_limit_bps)
+        return UPLOAD_LIMIT_WHILE_DOWNLOADING
+
+    def set_speed_limits(self, download_kbps: int, upload_kbps: int) -> None:
+        """Задаёт лимиты скорости скачивания/отдачи (КБ/с, 0 = без лимита)."""
+        self._download_limit_bps = max(0, int(download_kbps)) * 1024
+        self._upload_limit_bps = max(0, int(upload_kbps)) * 1024
+        try:
+            self._apply_download_rate_limit(self._download_limit_bps)
+            self._sync_upload_limit(bool(self._open_pieces))
+        except Exception:
+            pass
 
     def set_seeding_enabled(self, enabled: bool) -> None:
         self._seeding_enabled = bool(enabled)
         try:
             if self._seeding_enabled:
-                self._apply_upload_rate_limit(0)
+                self._apply_upload_rate_limit(self._upload_limit_bps)
                 self._apply_max_uploads(False)
             elif not self._open_pieces:
                 self._apply_upload_rate_limit(1024)
                 self._apply_max_uploads(True)
             else:
-                self._apply_upload_rate_limit(UPLOAD_LIMIT_WHILE_DOWNLOADING)
+                self._apply_upload_rate_limit(self._effective_download_upload_limit())
                 self._apply_max_uploads(False)
         except Exception:
             pass
@@ -465,10 +499,10 @@ class TorrentManager:
     def _sync_upload_limit(self, has_active_downloads: bool) -> None:
         try:
             if self._seeding_enabled:
-                self._apply_upload_rate_limit(0)
+                self._apply_upload_rate_limit(self._upload_limit_bps)
                 self._apply_max_uploads(False)
             elif has_active_downloads:
-                self._apply_upload_rate_limit(UPLOAD_LIMIT_WHILE_DOWNLOADING)
+                self._apply_upload_rate_limit(self._effective_download_upload_limit())
                 self._apply_max_uploads(False)
             else:
                 self._apply_upload_rate_limit(1024)
@@ -1103,10 +1137,64 @@ class TorrentManager:
             else:
                 head = await self._read_range(file_index, 0, min(size, 256 * 1024))
                 seg = parse_segment_head(head)
-                if not seg or seg["cues_rel"] is None:
+                if not seg:
                     return False
-                cues_abs = seg["segment_start"] + seg["cues_rel"]
-                if cues_abs >= size:
+                seg_start = int(seg["segment_start"])
+                timescale = int(seg["timescale"])
+                cues_rel = seg["cues_rel"]
+                info_rel = seg["info_rel"]
+                has_info = bool(seg["has_info"])
+
+                # Цепочка вторичных SeekHead (например, SeekHead -> SeekHead -> Cues)
+                if cues_rel is None and seg.get("seekhead_rels"):
+                    queue = list(seg["seekhead_rels"])
+                    visited: set[int] = set()
+                    reads_done = 0
+                    while queue and cues_rel is None and reads_done < 4:
+                        sh_rel = int(queue.pop(0))
+                        if sh_rel in visited:
+                            continue
+                        visited.add(sh_rel)
+                        sh_abs = seg_start + sh_rel
+                        if sh_abs >= size:
+                            continue
+                        reads_done += 1
+                        sh_hdr = await self._read_range(file_index, sh_abs, min(16, size - sh_abs))
+                        sh_hs = element_header_size(sh_hdr)
+                        if not sh_hs:
+                            continue
+                        sh_total = min(sh_hs[0] + sh_hs[1], 256 * 1024, size - sh_abs)
+                        sh_data = await self._read_range(file_index, sh_abs, sh_total)
+                        for seek_id, seek_pos in parse_seekhead_entries(sh_data):
+                            if seek_id == ID_CUES and cues_rel is None:
+                                cues_rel = seek_pos
+                            elif seek_id == ID_INFO and info_rel is None:
+                                info_rel = seek_pos
+                            elif seek_id == ID_SEEKHEAD and seek_pos not in visited and seek_pos not in queue:
+                                queue.append(seek_pos)
+
+                if not has_info and info_rel is not None:
+                    info_abs = seg_start + int(info_rel)
+                    if info_abs < size:
+                        info_hdr = await self._read_range(file_index, info_abs, min(16, size - info_abs))
+                        info_hs = element_header_size(info_hdr)
+                        if info_hs:
+                            info_total = min(info_hs[0] + info_hs[1], 64 * 1024, size - info_abs)
+                            info_data = await self._read_range(file_index, info_abs, info_total)
+                            parsed_ts = parse_info_timescale(info_data)
+                            if parsed_ts:
+                                timescale = parsed_ts
+
+                if cues_rel is not None:
+                    cues_abs: int | None = seg_start + int(cues_rel)
+                else:
+                    # Фолбэк: поиск Cues в последних 2 МБ файла (когда первые 256 КБ заняты шрифтами)
+                    tail_len = min(size, 2 * 1024 * 1024)
+                    tail_start = size - tail_len
+                    tail_data = await self._read_range(file_index, tail_start, tail_len)
+                    cues_abs = find_cues_in_tail(tail_data, tail_start, seg_start)
+
+                if cues_abs is None or cues_abs >= size:
                     return False
                 hdr = await self._read_range(file_index, cues_abs, min(16, size - cues_abs))
                 hs = element_header_size(hdr)
@@ -1114,7 +1202,7 @@ class TorrentManager:
                     return False
                 total = min(hs[0] + hs[1], 16 * 1024 * 1024, size - cues_abs)
                 cues_data = await self._read_range(file_index, cues_abs, total)
-                points = parse_cues(cues_data, seg["segment_start"], seg["timescale"])
+                points = parse_cues(cues_data, seg_start, timescale)
                 if len(points) < 2 or self._info_hash != active_hash:
                     return False
                 self._time_index[file_index] = ([p[0] for p in points], [p[1] for p in points])

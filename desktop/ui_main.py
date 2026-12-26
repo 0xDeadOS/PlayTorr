@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -2314,12 +2315,21 @@ class MainWindow(QMainWindow):
     def _apply_track_wishes(self) -> None:
         if not self._source_key or self._file_loaded_for_key != self._source_key:
             return
+        settings = self.backend.store.get_settings()
         if self._audio_wish_applied_key != self._source_key and self._audio_tracks:
             self._audio_wish_applied_key = self._source_key
             if self._audio_wish:
                 best_a = match_track(self._audio_tracks, self._audio_wish)
                 if best_a and not best_a.get("selected"):
                     self.mpv.set_audio(best_a["id"])
+            else:
+                pref_a = [c.strip() for c in re.split(r"[,;\s]+", str(settings.get("preferred_audio_langs") or "")) if c.strip()]
+                for code in pref_a:
+                    cand_a = match_track(self._audio_tracks, {"lang": code})
+                    if cand_a is not None:
+                        if not cand_a.get("selected"):
+                            self.mpv.set_audio(cand_a["id"])
+                        break
         if self._sub_wish_applied_key != self._source_key:
             if self._sub_wish == "no":
                 self._sub_wish_applied_key = self._source_key
@@ -2330,6 +2340,18 @@ class MainWindow(QMainWindow):
                     self._sub_wish_applied_key = self._source_key
                     if not best_s.get("selected"):
                         self.mpv.set_subtitle(best_s["id"])
+            elif self._sub_wish is None and self._sub_tracks:
+                pref_s = [c.strip() for c in re.split(r"[,;\s]+", str(settings.get("preferred_sub_langs") or "")) if c.strip()]
+                if pref_s:
+                    self._sub_wish_applied_key = self._source_key
+                    for code in pref_s:
+                        cand_s = match_track(self._sub_tracks, {"lang": code, "forced": False})
+                        if cand_s is None:
+                            cand_s = match_track(self._sub_tracks, {"lang": code})
+                        if cand_s is not None:
+                            if not cand_s.get("selected"):
+                                self.mpv.set_subtitle(cand_s["id"])
+                            break
 
     def _on_tracks_changed(self, audio: list[dict[str, Any]], subs: list[dict[str, Any]]) -> None:
         self._audio_tracks = audio

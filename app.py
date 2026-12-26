@@ -190,6 +190,84 @@ def clear_managed_cache(store: StateStore, tm: TorrentManager) -> int:
     return freed
 
 
+def enforce_cache_quota(
+    store: StateStore,
+    resume_dir: Path | None = None,
+    active_info_hash: str | None = None,
+    quota_bytes_override: int | None = None,
+) -> int:
+    """LRU-автоочистка старых неактивных раздач при превышении дисковой квоты (история сохраняется)."""
+    if quota_bytes_override is not None:
+        quota_bytes = int(quota_bytes_override)
+    else:
+        quota_gb = int(store.get_settings().get("cache_quota_gb", 0) or 0)
+        quota_bytes = quota_gb * (1024 ** 3)
+    if quota_bytes <= 0:
+        return 0
+
+    dl_dir = store.get_download_dir().resolve()
+    allowed_roots = [dl_dir, store.default_download_dir.resolve()]
+    active_ih = (active_info_hash or "").strip().lower()
+
+    path_to_meta: dict[str, tuple[str, float]] = {}
+    for item in store.get_history():
+        mp = item.get("managed_path")
+        if not mp:
+            continue
+        try:
+            norm = os.path.normcase(str(Path(str(mp)).resolve()))
+        except OSError:
+            continue
+        path_to_meta[norm] = (
+            str(item.get("info_hash") or "").lower(),
+            float(item.get("updated_at") or 0.0),
+        )
+
+    items: list[tuple[float, str, Path, int]] = []
+    total_size = 0
+    for target in store.get_managed_downloads():
+        try:
+            res = target.resolve()
+        except OSError:
+            continue
+        if not res.exists():
+            store.remove_managed_download(res)
+            continue
+        if not any(_is_strictly_inside(res, root) for root in allowed_roots):
+            continue
+        sz = _get_path_size(res)
+        total_size += sz
+        norm = os.path.normcase(str(res))
+        ih, updated_at = path_to_meta.get(norm, ("", 0.0))
+        if updated_at <= 0.0:
+            try:
+                updated_at = float(res.stat().st_mtime)
+            except OSError:
+                updated_at = 0.0
+        items.append((updated_at, ih, res, sz))
+
+    if total_size <= quota_bytes:
+        return 0
+
+    # Самые старые неактивные раздачи удаляются первыми
+    items.sort(key=lambda x: x[0])
+    freed_total = 0
+    for _ts, ih, res, sz in items:
+        if total_size <= quota_bytes:
+            break
+        if active_ih and ih == active_ih:
+            continue
+        freed = delete_managed_path(res, allowed_roots)
+        if freed > 0 or not res.exists():
+            store.remove_managed_download(res)
+            if resume_dir is not None and ih and not ih.startswith("local:"):
+                (resume_dir / f"{ih}.fastresume").unlink(missing_ok=True)
+            total_size = max(0, total_size - (freed or sz))
+            freed_total += freed or sz
+            logger.info("LRU-квота кэша: удалена старая раздача %s (освобождено %d байт)", res, freed or sz)
+    return freed_total
+
+
 def _parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | None:
     if not range_header or not range_header.startswith("bytes="):
         return None
@@ -221,12 +299,28 @@ def create_app(
     download_dir: Path | None = None,
 ) -> web.Application:
     store = StateStore(PROJECT_ROOT, data_dir=data_dir, download_dir=download_dir)
+    settings = store.get_settings()
+
+    def _on_download_path(ih: str, p: Path) -> None:
+        store.register_managed_download(p, info_hash=ih)
+        if int(store.get_settings().get("cache_quota_gb", 0) or 0) > 0:
+            threading.Thread(
+                target=enforce_cache_quota,
+                kwargs={"store": store, "resume_dir": store.data_dir / "resume", "active_info_hash": ih},
+                name="tvp_quota_check",
+                daemon=True,
+            ).start()
+
     tm = TorrentManager(
         store.get_download_dir(),
         resume_dir=store.data_dir / "resume",
-        on_download_path=lambda ih, p: store.register_managed_download(p, info_hash=ih),
+        on_download_path=_on_download_path,
     )
-    tm.set_seeding_enabled(bool(store.get_settings().get("seeding_enabled", False)))
+    tm.set_seeding_enabled(bool(settings.get("seeding_enabled", False)))
+    tm.set_speed_limits(
+        int(settings.get("download_limit_kbps", 0) or 0),
+        int(settings.get("upload_limit_kbps", 0) or 0),
+    )
 
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app["store"] = store
@@ -234,6 +328,13 @@ def create_app(
 
     async def on_startup(_: web.Application) -> None:
         await tm.start()
+        if int(store.get_settings().get("cache_quota_gb", 0) or 0) > 0:
+            threading.Thread(
+                target=enforce_cache_quota,
+                kwargs={"store": store, "resume_dir": tm.resume_dir, "active_info_hash": None},
+                name="tvp_quota_startup",
+                daemon=True,
+            ).start()
 
     async def on_cleanup(_: web.Application) -> None:
         await tm.stop()
@@ -413,6 +514,14 @@ class EmbeddedBackendServer:
             return freed
 
         return int(self.call_async(_do_clear(), timeout=20.0))
+
+    def enforce_cache_quota_sync(self) -> int:
+        assert self.app is not None
+        return enforce_cache_quota(
+            self.store,
+            resume_dir=self.torrent.resume_dir,
+            active_info_hash=self.call_sync(self.torrent.get_info_hash),
+        )
 
     def raw_stream_url(self, info_hash: str, file_index: int, filename: str) -> str:
         safe_name = quote(filename or f"file_{file_index}.mkv", safe="._-")

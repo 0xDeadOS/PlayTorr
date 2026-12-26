@@ -8,6 +8,7 @@ from typing import Any
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -17,7 +18,9 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -292,11 +295,12 @@ class SettingsDialog(QDialog):
         _enable_windows_dark_titlebar(self)
         self.cacheSizeReady.connect(self._on_cache_size_ready)
         self.cacheCleared.connect(self._on_cache_cleared)
+        self._last_cache_size_bytes = 0
 
         settings = backend.store.get_settings()
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
 
         hdr = QLabel("Настройки и кэш")
         hdr.setStyleSheet("font-size: 17px; font-weight: 700; color: #f2f4f8;")
@@ -343,10 +347,76 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(dl_card)
 
+        net_card = QFrame()
+        net_card.setObjectName("sectionCard")
+        nc_l = QVBoxLayout(net_card)
+        nc_l.setContentsMargins(16, 12, 16, 12)
+        nc_l.setSpacing(8)
+
+        sec_net = QLabel("Сеть и дорожки по умолчанию")
+        sec_net.setStyleSheet("font-size: 12px; font-weight: 700; color: #b8bfc9; border: none; background: transparent;")
+        nc_l.addWidget(sec_net)
+
+        spd_row = QHBoxLayout()
+        spd_row.setSpacing(10)
+        lbl_dl_lim = QLabel("Скачивание:")
+        lbl_dl_lim.setStyleSheet("color: #8f96a3; font-size: 12px; border: none; background: transparent;")
+        self.dl_limit_spin = QSpinBox()
+        self.dl_limit_spin.setRange(0, 500000)
+        self.dl_limit_spin.setSingleStep(512)
+        self.dl_limit_spin.setSpecialValueText("Без лимита")
+        self.dl_limit_spin.setSuffix(" КБ/с")
+        self.dl_limit_spin.setValue(max(0, int(settings.get("download_limit_kbps", 0) or 0)))
+
+        lbl_ul_lim = QLabel("Отдача:")
+        lbl_ul_lim.setStyleSheet("color: #8f96a3; font-size: 12px; border: none; background: transparent;")
+        self.ul_limit_spin = QSpinBox()
+        self.ul_limit_spin.setRange(0, 500000)
+        self.ul_limit_spin.setSingleStep(256)
+        self.ul_limit_spin.setSpecialValueText("Без лимита")
+        self.ul_limit_spin.setSuffix(" КБ/с")
+        self.ul_limit_spin.setValue(max(0, int(settings.get("upload_limit_kbps", 0) or 0)))
+
+        spd_row.addWidget(lbl_dl_lim)
+        spd_row.addWidget(self.dl_limit_spin, 1)
+        spd_row.addWidget(lbl_ul_lim)
+        spd_row.addWidget(self.ul_limit_spin, 1)
+        nc_l.addLayout(spd_row)
+
+        langs_row = QHBoxLayout()
+        langs_row.setSpacing(10)
+        a_col = QVBoxLayout()
+        a_col.setSpacing(3)
+        lbl_pa = QLabel("Языки аудио (приоритет):")
+        lbl_pa.setStyleSheet("color: #8f96a3; font-size: 11px; border: none; background: transparent;")
+        self.pref_audio_input = QLineEdit(str(settings.get("preferred_audio_langs", "")))
+        self.pref_audio_input.setPlaceholderText("rus, ukr, jpn, eng")
+        self.pref_audio_input.setFixedHeight(32)
+        a_col.addWidget(lbl_pa)
+        a_col.addWidget(self.pref_audio_input)
+
+        s_col = QVBoxLayout()
+        s_col.setSpacing(3)
+        lbl_ps = QLabel("Языки субтитров (приоритет):")
+        lbl_ps.setStyleSheet("color: #8f96a3; font-size: 11px; border: none; background: transparent;")
+        self.pref_sub_input = QLineEdit(str(settings.get("preferred_sub_langs", "")))
+        self.pref_sub_input.setPlaceholderText("rus, ukr, eng")
+        self.pref_sub_input.setFixedHeight(32)
+        s_col.addWidget(lbl_ps)
+        s_col.addWidget(self.pref_sub_input)
+
+        langs_row.addLayout(a_col, 1)
+        langs_row.addLayout(s_col, 1)
+        nc_l.addLayout(langs_row)
+        layout.addWidget(net_card)
+
         cache_card = QFrame()
         cache_card.setObjectName("sectionCard")
-        cc_l = QHBoxLayout(cache_card)
-        cc_l.setContentsMargins(16, 14, 16, 14)
+        cc_outer = QVBoxLayout(cache_card)
+        cc_outer.setContentsMargins(16, 12, 16, 12)
+        cc_outer.setSpacing(10)
+
+        cc_l = QHBoxLayout()
         cc_l.setSpacing(12)
 
         cc_txt = QVBoxLayout()
@@ -357,7 +427,6 @@ class SettingsDialog(QDialog):
         self.cache_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #f2f4f8; border: none; background: transparent;")
         cc_txt.addWidget(sec2)
         cc_txt.addWidget(self.cache_lbl)
-        self._refresh_cache_size()
 
         btn_clear = QPushButton("Очистить кэш")
         btn_clear.setObjectName("dangerBtn")
@@ -370,6 +439,35 @@ class SettingsDialog(QDialog):
 
         cc_l.addLayout(cc_txt, 1)
         cc_l.addWidget(btn_clear)
+        cc_outer.addLayout(cc_l)
+
+        quota_row = QHBoxLayout()
+        quota_row.setSpacing(10)
+        lbl_q = QLabel("Лимит кэша (LRU-очистка):")
+        lbl_q.setStyleSheet("color: #8f96a3; font-size: 12px; border: none; background: transparent;")
+        self.quota_combo = QComboBox()
+        for q_label, q_gb in (("Без лимита", 0), ("20 ГБ", 20), ("50 ГБ", 50), ("100 ГБ", 100)):
+            self.quota_combo.addItem(q_label, q_gb)
+        saved_q = int(settings.get("cache_quota_gb", 0) or 0)
+        q_idx = self.quota_combo.findData(saved_q)
+        self.quota_combo.setCurrentIndex(q_idx if q_idx >= 0 else 0)
+        self.quota_combo.currentIndexChanged.connect(self._update_quota_bar)
+        self.cache_quota_info = QLabel("")
+        self.cache_quota_info.setStyleSheet("color: #94a3b8; font-size: 11px; border: none; background: transparent;")
+        quota_row.addWidget(lbl_q)
+        quota_row.addWidget(self.quota_combo)
+        quota_row.addStretch()
+        quota_row.addWidget(self.cache_quota_info)
+        cc_outer.addLayout(quota_row)
+
+        self.cache_quota_bar = QProgressBar()
+        self.cache_quota_bar.setObjectName("quotaBar")
+        self.cache_quota_bar.setRange(0, 100)
+        self.cache_quota_bar.setTextVisible(False)
+        self.cache_quota_bar.hide()
+        cc_outer.addWidget(self.cache_quota_bar)
+
+        self._refresh_cache_size()
         layout.addWidget(cache_card)
 
         footer = QHBoxLayout()
@@ -402,7 +500,21 @@ class SettingsDialog(QDialog):
         threading.Thread(target=_calc, name="cache_size_calc", daemon=True).start()
 
     def _on_cache_size_ready(self, size: int) -> None:
-        self.cache_lbl.setText(format_bytes(size))
+        self._last_cache_size_bytes = max(0, int(size))
+        self.cache_lbl.setText(format_bytes(self._last_cache_size_bytes))
+        self._update_quota_bar()
+
+    def _update_quota_bar(self) -> None:
+        quota_gb = int(self.quota_combo.currentData() or 0)
+        if quota_gb <= 0:
+            self.cache_quota_bar.hide()
+            self.cache_quota_info.setText("")
+            return
+        quota_bytes = quota_gb * (1024 ** 3)
+        pct = int(round(max(0.0, min(1.0, self._last_cache_size_bytes / quota_bytes)) * 100))
+        self.cache_quota_bar.setValue(pct)
+        self.cache_quota_bar.show()
+        self.cache_quota_info.setText(f"{format_bytes(self._last_cache_size_bytes)} / {quota_gb} ГБ")
 
     def _browse_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Выберите папку для загрузок", self.dir_input.text())
@@ -442,12 +554,27 @@ class SettingsDialog(QDialog):
             QMessageBox.information(self, "Готово", f"Кэш очищен. Освобождено: {format_bytes(freed)}")
 
     def _save(self) -> None:
+        quota_gb = int(self.quota_combo.currentData() or 0)
+        dl_kbps = int(self.dl_limit_spin.value())
+        ul_kbps = int(self.ul_limit_spin.value())
         updated = self.backend.store.update_settings(
             download_dir=self.dir_input.text().strip() or None,
             cleanup_on_exit=self.cleanup_cb.isChecked(),
             seeding_enabled=self.seeding_cb.isChecked(),
             aniskip_enabled=self.aniskip_cb.isChecked(),
+            cache_quota_gb=quota_gb,
+            download_limit_kbps=dl_kbps,
+            upload_limit_kbps=ul_kbps,
+            preferred_audio_langs=self.pref_audio_input.text().strip(),
+            preferred_sub_langs=self.pref_sub_input.text().strip(),
         )
         self.backend.call_sync(self.backend.torrent.set_download_dir, self.backend.store.get_download_dir())
         self.backend.call_sync(self.backend.torrent.set_seeding_enabled, bool(updated.get("seeding_enabled", False)))
+        self.backend.call_sync(self.backend.torrent.set_speed_limits, dl_kbps, ul_kbps)
+        if quota_gb > 0:
+            threading.Thread(
+                target=self.backend.enforce_cache_quota_sync,
+                name="tvp_quota_apply",
+                daemon=True,
+            ).start()
         self.accept()
