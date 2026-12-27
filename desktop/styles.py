@@ -25,6 +25,18 @@ QLineEdit:focus {
     border-color: rgba(255,255,255,0.42);
     background: #0f1115;
 }
+QLineEdit#startInput {
+    background: #0d0e11;
+    border: 1px solid #2a2e36;
+    border-radius: 10px;
+    padding: 0 14px;
+    min-height: 44px;
+    font-size: 13px;
+}
+QLineEdit#startInput:focus {
+    border-color: #5ab0ff;
+    background: #101217;
+}
 QPushButton {
     background: rgba(255,255,255,0.06);
     color: #f2f4f8;
@@ -48,35 +60,34 @@ QPushButton:disabled {
     border-color: rgba(255,255,255,0.05);
 }
 QPushButton#primaryBtn {
-    background: #f2f4f8;
-    border: 1px solid #f2f4f8;
+    background: #5ab0ff;
+    border: 1px solid #5ab0ff;
     color: #0d0e11;
-    border-radius: 6px;
+    border-radius: 10px;
     padding: 0 18px;
     font-weight: 700;
 }
 QPushButton#primaryBtn:hover {
-    background: #ffffff;
-    border-color: #ffffff;
-    color: #000000;
+    background: #7cc2ff;
+    border-color: #7cc2ff;
+    color: #0d0e11;
 }
 QPushButton#primaryBtn:pressed {
-    background: #d4d8e0;
-    border-color: #d4d8e0;
+    background: #469de8;
+    border-color: #469de8;
 }
 QPushButton#actionTileBtn {
     background: rgba(255,255,255,0.05);
-    border: 1px solid rgba(255,255,255,0.12);
-    border-radius: 6px;
-    color: #e6e9ef;
-    min-height: 38px;
-    padding: 0 14px;
+    border: 1px solid #2a2e36;
+    border-radius: 10px;
+    color: #f2f4f8;
+    padding: 0 16px;
     font-size: 13px;
     font-weight: 600;
 }
 QPushButton#actionTileBtn:hover {
-    background: rgba(255,255,255,0.11);
-    border-color: rgba(255,255,255,0.26);
+    background: rgba(255,255,255,0.10);
+    border-color: #3e4451;
     color: #ffffff;
 }
 QPushButton#actionTileBtn:pressed {
@@ -135,9 +146,25 @@ QPushButton#iconBtn:disabled {
     border-color: transparent;
 }
 QFrame#sectionCard {
-    background: #14161a;
-    border: 1px solid rgba(255,255,255,0.10);
-    border-radius: 8px;
+    background: #16181d;
+    border: 1px solid #2a2e36;
+    border-radius: 12px;
+}
+QFrame#continueCard {
+    background: #16181d;
+    border: 1px solid #2a2e36;
+    border-radius: 14px;
+}
+QProgressBar#continueProg {
+    background: rgba(255,255,255,0.12);
+    border: none;
+    border-radius: 2px;
+    min-height: 5px;
+    max-height: 5px;
+}
+QProgressBar#continueProg::chunk {
+    background: #5ab0ff;
+    border-radius: 2px;
 }
 QListWidget {
     background: transparent;

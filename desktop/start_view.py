@@ -6,11 +6,12 @@ import ctypes
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QPoint, QSize, Qt
-from PySide6.QtGui import QFontMetrics, QMouseEvent, QPainter
+from PySide6.QtGui import QContextMenuEvent, QFontMetrics, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -121,6 +122,52 @@ def format_time(sec: float) -> str:
     if h > 0:
         return f"{h}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+
+
+def format_relative_time(timestamp: float | None, now: float | None = None) -> str:
+    """Форматирует давность события на русском языке."""
+    if timestamp is None:
+        return ""
+    try:
+        ts = float(timestamp)
+    except (TypeError, ValueError):
+        return ""
+    if ts <= 0:
+        return ""
+    current = time.time() if now is None else float(now)
+    diff = max(0.0, current - ts)
+    if diff < 60:
+        return "только что"
+    if diff < 3600:
+        return f"{int(diff // 60)} мин назад"
+    if diff < 86400:
+        return f"{int(diff // 3600)} ч назад"
+    days = int(diff // 86400)
+    if days == 1:
+        return "вчера"
+    if days < 30:
+        if 11 <= (days % 100) <= 14:
+            unit = "дней"
+        elif days % 10 == 1:
+            unit = "день"
+        elif days % 10 in (2, 3, 4):
+            unit = "дня"
+        else:
+            unit = "дней"
+        return f"{days} {unit} назад"
+    if days < 365:
+        months = max(1, days // 30)
+        return f"{months} мес. назад"
+    years = max(1, days // 365)
+    if 11 <= (years % 100) <= 14:
+        unit = "лет"
+    elif years % 10 == 1:
+        unit = "год"
+    elif years % 10 in (2, 3, 4):
+        unit = "года"
+    else:
+        unit = "лет"
+    return f"{years} {unit} назад"
 
 
 def format_bytes(num: int | float) -> str:
@@ -242,6 +289,156 @@ class ElidedLabel(QLabel):
         fm = QFontMetrics(self.font())
         elided = fm.elidedText(self._full_text, self._elide_mode, max(0, self.width() - 4))
         painter.drawText(self.rect(), int(self.alignment() | Qt.AlignmentFlag.AlignVCenter), elided)
+
+
+class ContinueCard(QFrame):
+    """Карточка быстрого продолжения самого свежего незавершённого просмотра."""
+
+    def __init__(
+        self,
+        on_continue=None,
+        on_episodes=None,
+        on_menu=None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("continueCard")
+        self._on_continue = on_continue
+        self._on_episodes = on_episodes
+        self._on_menu = on_menu
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+        lbl_kicker = QLabel("ПРОДОЛЖИТЬ")
+        lbl_kicker.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #5ab0ff;"
+            " letter-spacing: 0.6px; border: none; background: transparent;"
+        )
+        self.lbl_ago = QLabel("")
+        self.lbl_ago.setStyleSheet("font-size: 12px; color: #a4abb8; border: none; background: transparent;")
+        self.btn_more = QPushButton("")
+        self.btn_more.setObjectName("iconBtn")
+        self.btn_more.setFixedSize(28, 28)
+        self.btn_more.setIcon(svg_icon("more", size=15, color="#a4abb8", active_color="#ffffff"))
+        self.btn_more.setIconSize(QSize(15, 15))
+        self.btn_more.setToolTip("Действия")
+        self.btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_more.clicked.connect(self._emit_more_menu)
+
+        top_row.addWidget(lbl_kicker, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_row.addStretch(1)
+        top_row.addWidget(self.lbl_ago, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_row.addWidget(self.btn_more, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(top_row)
+
+        self.lbl_title = ElidedLabel("", elide_mode=Qt.TextElideMode.ElideRight)
+        self.lbl_title.setStyleSheet(
+            "font-size: 18px; font-weight: 700; color: #f2f4f8; border: none; background: transparent;"
+        )
+        layout.addWidget(self.lbl_title)
+
+        self.lbl_episode = ElidedLabel("", elide_mode=Qt.TextElideMode.ElideRight)
+        self.lbl_episode.setStyleSheet(
+            "font-size: 13px; font-weight: 500; color: #a4abb8; border: none; background: transparent;"
+        )
+        layout.addWidget(self.lbl_episode)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("continueProg")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.lbl_time = QLabel("")
+        self.lbl_time.setStyleSheet("font-size: 12px; color: #a4abb8; border: none; background: transparent;")
+        layout.addWidget(self.lbl_time)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(10)
+
+        self.btn_continue = QPushButton("Продолжить")
+        self.btn_continue.setObjectName("primaryBtn")
+        self.btn_continue.setIcon(svg_icon("play", size=14, color="#0d0e11", active_color="#000000"))
+        self.btn_continue.setIconSize(QSize(14, 14))
+        self.btn_continue.setMinimumHeight(44)
+        self.btn_continue.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_continue.clicked.connect(self._emit_continue)
+
+        self.btn_episodes = QPushButton("Все серии")
+        self.btn_episodes.setObjectName("actionTileBtn")
+        self.btn_episodes.setIcon(svg_icon("episodes", size=15, color="#f2f4f8", active_color="#ffffff"))
+        self.btn_episodes.setIconSize(QSize(15, 15))
+        self.btn_episodes.setMinimumHeight(44)
+        self.btn_episodes.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_episodes.clicked.connect(self._emit_episodes)
+
+        btn_row.addWidget(self.btn_continue)
+        btn_row.addWidget(self.btn_episodes)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+    def set_entry(
+        self,
+        *,
+        title: str,
+        tooltip_title: str,
+        ep_label: str,
+        time_text: str,
+        ago_text: str,
+        progress_pct: int,
+        show_progress: bool,
+        continue_btn_text: str,
+        show_episodes: bool,
+    ) -> None:
+        self.lbl_title.setText(title)
+        tip = tooltip_title or title
+        self.lbl_title.setToolTip(tip)
+        self.setToolTip(tip)
+
+        self.lbl_episode.setText(ep_label)
+        self.lbl_episode.setVisible(bool(ep_label))
+
+        self.lbl_ago.setText(ago_text)
+        self.lbl_ago.setVisible(bool(ago_text))
+
+        if show_progress:
+            val = max(2, min(100, int(progress_pct))) if progress_pct > 0 else 0
+            self.progress_bar.setValue(val)
+            self.progress_bar.show()
+        else:
+            self.progress_bar.hide()
+
+        self.lbl_time.setText(time_text)
+        self.lbl_time.setVisible(bool(time_text))
+
+        self.btn_continue.setText(continue_btn_text)
+        self.btn_episodes.setVisible(bool(show_episodes))
+
+    def _emit_continue(self) -> None:
+        if self._on_continue is not None:
+            self._on_continue()
+
+    def _emit_episodes(self) -> None:
+        if self._on_episodes is not None:
+            self._on_episodes()
+
+    def _emit_more_menu(self) -> None:
+        if self._on_menu is not None:
+            pos = self.btn_more.mapToGlobal(QPoint(0, self.btn_more.height() + 2))
+            self._on_menu(pos)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        if self._on_menu is not None:
+            self._on_menu(event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
 
 class HistoryItemWidget(QWidget):

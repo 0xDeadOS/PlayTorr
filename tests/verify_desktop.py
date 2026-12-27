@@ -273,15 +273,15 @@ def test_ui_geometry_and_icons() -> None:
         backend.store.update_progress(k_wip, f_wip.name, position_sec=40.0, duration_sec=600.0, magnet_or_source=str(f_wip), source_kind="local")
         backend.store.update_progress(k_done, f_done.name, position_sec=590.0, duration_sec=600.0, magnet_or_source=str(f_done), source_kind="local", completed=True)
         win._refresh_history()
-        assert win.history_list.count() == 2
-        first_data = win.history_list.item(0).data(Qt.ItemDataRole.UserRole)
-        second_data = win.history_list.item(1).data(Qt.ItemDataRole.UserRole)
-        assert first_data["info_hash"] == k_wip, "Незавершённая запись должна быть выше просмотренной"
-        assert second_data["info_hash"] == k_done
-        assert not win.history_list.item(0).text().startswith("Series.S01E03.mkv"), (
-            "Расширение .mkv должно скрываться в отображаемом названии локальной карточки"
+        assert not win.continue_card.isHidden(), "Самая свежая незавершённая запись должна быть в ContinueCard"
+        assert win.continue_card.lbl_title.text() == "Series", (
+            f"Расширение .mkv и маркер серии должны скрываться в ContinueCard, получено: '{win.continue_card.lbl_title.text()}'"
         )
-        done_widget = win.history_list.itemWidget(win.history_list.item(1))
+        assert win.history_list.count() == 1, "Запись из ContinueCard не должна повторяться в списке «Недавнее»"
+        done_item = win.history_list.item(0)
+        done_data = done_item.data(Qt.ItemDataRole.UserRole)
+        assert done_data["info_hash"] == k_done
+        done_widget = win.history_list.itemWidget(done_item)
         assert done_widget is not None and len(done_widget.findChildren(QProgressBar)) == 0, (
             "У просмотренной карточки не должно быть 100%-полосы прогресса"
         )

@@ -76,6 +76,7 @@ from desktop.thumbnail_service import ThumbnailService
 from desktop.start_view import (
     SUB_EXTS,
     VIDEO_EXTS,
+    ContinueCard,
     ElidedLabel,
     HistoryItemWidget,
     _enable_windows_dark_titlebar,
@@ -168,6 +169,8 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self._history_filter_kind = "all"
         self._history_search_query = ""
         self._disk_size_cache: dict[str, tuple[float, int]] = {}
+        self._continue_entry_data: dict[str, Any] | None = None
+        self._continue_episodes_folder = ""
 
         icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
         if icon_path.is_file():
@@ -267,7 +270,7 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         outer.setSpacing(0)
 
         content_wrap = QWidget()
-        content_wrap.setMaximumWidth(780)
+        content_wrap.setMaximumWidth(820)
         content_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(content_wrap)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -278,14 +281,8 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         hdr_row.setSpacing(12)
         hdr_icon = QLabel()
         hdr_icon.setPixmap(svg_pixmap("brand_play", size=34, color="#f2f4f8"))
-        brand_col = QVBoxLayout()
-        brand_col.setSpacing(1)
         hdr_text = QLabel("PlayTorr")
         hdr_text.setStyleSheet("font-size: 22px; font-weight: 700; color: #f2f4f8; letter-spacing: -0.3px;")
-        sub = QLabel("Встроенный mpv  •  4K HEVC / HDR  •  Последовательный стриминг")
-        sub.setStyleSheet("font-size: 12px; color: #8f96a3;")
-        brand_col.addWidget(hdr_text)
-        brand_col.addWidget(sub)
 
         btn_settings = QPushButton("Настройки")
         btn_settings.setIcon(svg_icon("settings", size=15, color="#d4d8e0", active_color="#ffffff"))
@@ -295,44 +292,48 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         btn_settings.clicked.connect(self.open_settings)
 
         hdr_row.addWidget(hdr_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-        hdr_row.addLayout(brand_col, 1)
+        hdr_row.addWidget(hdr_text, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
         hdr_row.addWidget(btn_settings, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(hdr_row)
 
         # Карточка открытия источника
         card = QFrame()
-        card.setStyleSheet(
-            "QFrame { background: #14161a; border: 1px solid rgba(255,255,255,0.10);"
-            " border-radius: 8px; }"
-        )
+        card.setObjectName("sectionCard")
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(18, 18, 18, 14)
-        cl.setSpacing(12)
+        cl.setContentsMargins(16, 16, 16, 16)
+        cl.setSpacing(8)
 
         row = QHBoxLayout()
         row.setSpacing(8)
         self.start_magnet_input = QLineEdit()
-        self.start_magnet_input.setPlaceholderText("Вставьте magnet-ссылку, URL на .torrent или путь к файлу / папке…")
+        self.start_magnet_input.setObjectName("startInput")
+        self.start_magnet_input.setMinimumHeight(44)
+        self.start_magnet_input.setPlaceholderText("Вставьте magnet или ссылку — или перетащите файл в окно")
         self.start_magnet_input.returnPressed.connect(self._on_start_magnet)
         self.start_magnet_input.textChanged.connect(self._on_start_input_text_changed)
-        btn_paste = QPushButton("Вставить")
-        btn_paste.setIcon(svg_icon("clipboard", size=14, color="#d4d8e0", active_color="#ffffff"))
-        btn_paste.setIconSize(QSize(14, 14))
-        btn_paste.setMinimumHeight(38)
-        btn_paste.setToolTip("Вставить ссылку из буфера обмена (Ctrl+V)")
-        btn_paste.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_paste.clicked.connect(self._paste_from_clipboard)
+
         btn_go = QPushButton("Смотреть")
         btn_go.setObjectName("primaryBtn")
         btn_go.setIcon(svg_icon("play", size=14, color="#0d0e11", active_color="#000000"))
         btn_go.setIconSize(QSize(14, 14))
-        btn_go.setMinimumHeight(38)
+        btn_go.setMinimumHeight(44)
         btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_go.clicked.connect(self._on_start_magnet)
         self.btn_start_go = btn_go
+
+        btn_pick_file = QPushButton("Выбрать файл…")
+        btn_pick_file.setObjectName("actionTileBtn")
+        btn_pick_file.setIcon(svg_icon("folder_open", size=15, color="#f2f4f8", active_color="#ffffff"))
+        btn_pick_file.setIconSize(QSize(15, 15))
+        btn_pick_file.setMinimumHeight(44)
+        btn_pick_file.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_pick_file.clicked.connect(self._pick_source_file)
+        self.btn_start_pick_file = btn_pick_file
+
         row.addWidget(self.start_magnet_input, 1)
-        row.addWidget(btn_paste)
         row.addWidget(btn_go)
+        row.addWidget(btn_pick_file)
         cl.addLayout(row)
 
         self.lbl_input_feedback = QLabel("")
@@ -340,31 +341,6 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self.lbl_input_feedback.setStyleSheet("color: #fb7185; font-size: 11px; border: none; background: transparent;")
         self.lbl_input_feedback.hide()
         cl.addWidget(self.lbl_input_feedback)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
-        btn_open_torrent = QPushButton("Открыть .torrent файл")
-        btn_open_torrent.setObjectName("actionTileBtn")
-        btn_open_torrent.setIcon(svg_icon("file_torrent", size=16, color="#d4d8e0", active_color="#ffffff"))
-        btn_open_torrent.setIconSize(QSize(16, 16))
-        btn_open_torrent.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open_torrent.clicked.connect(self._pick_torrent_file)
-
-        btn_open_video = QPushButton("Локальное видео")
-        btn_open_video.setObjectName("actionTileBtn")
-        btn_open_video.setIcon(svg_icon("folder_video", size=16, color="#d4d8e0", active_color="#ffffff"))
-        btn_open_video.setIconSize(QSize(16, 16))
-        btn_open_video.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open_video.clicked.connect(self._pick_local_video)
-
-        btn_row.addWidget(btn_open_torrent, 1)
-        btn_row.addWidget(btn_open_video, 1)
-        cl.addLayout(btn_row)
-
-        hint = QLabel("Или перетащите magnet, .torrent, видеофайл или папку прямо в окно плеера")
-        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint.setStyleSheet("color: #7a8290; font-size: 11px; border: none; background: transparent;")
-        cl.addWidget(hint)
 
         layout.addWidget(card)
 
@@ -433,14 +409,23 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self.magnet_wait_card.hide()
         layout.addWidget(self.magnet_wait_card)
 
-        # Секция «Продолжить просмотр»
+        # Карточка быстрого продолжения самого свежего незавершённого просмотра
+        self.continue_card = ContinueCard(
+            on_continue=self._on_continue_card_play,
+            on_episodes=self._on_continue_card_episodes,
+            on_menu=self._on_continue_card_menu,
+        )
+        self.continue_card.hide()
+        layout.addWidget(self.continue_card)
+
+        # Секция «Недавнее»
         self.history_section = QWidget()
         hs_l = QVBoxLayout(self.history_section)
         hs_l.setContentsMargins(0, 4, 0, 0)
         hs_l.setSpacing(8)
 
         hist_hdr = QHBoxLayout()
-        lbl_hist = QLabel("Продолжить просмотр")
+        lbl_hist = QLabel("Недавнее")
         lbl_hist.setStyleSheet("font-size: 14px; font-weight: 600; color: #f2f4f8;")
         self.history_count_lbl = QLabel("")
         self.history_count_lbl.setStyleSheet(
@@ -774,14 +759,23 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         _set_prevent_sleep(False)
         self._mode = "start"
         self.stack.setCurrentIndex(0)
-        self._refresh_history()
         self._refresh_active_session_banner()
+        self._refresh_history()
         self._refresh_start_footer()
         self.start_magnet_input.setFocus()
+
+    def _has_active_session(self) -> bool:
+        if self._source_kind == "local" and self._local_path is not None:
+            return True
+        if self._source_kind == "torrent":
+            st = self.backend.call_sync(self.backend.torrent.get_status)
+            return st.get("state") not in ("idle", None)
+        return False
 
     def _refresh_active_session_banner(self) -> None:
         if self._mode != "start":
             return
+        was_visible = not self.active_session_card.isHidden()
         if self._source_kind == "torrent":
             st = self.backend.call_sync(self.backend.torrent.get_status)
             state = st.get("state")
@@ -826,6 +820,8 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
                     self.active_session_prog.setValue(max(2, pct) if pct > 0 else 0)
                     self.active_session_prog.setVisible(pct > 0)
                 self.active_session_card.show()
+                if not was_visible:
+                    self._refresh_history()
                 return
         elif self._source_kind == "local" and self._local_path is not None:
             self.lbl_active_title.setText(self._local_path.name)
@@ -844,9 +840,13 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
             else:
                 self.active_session_prog.hide()
             self.active_session_card.show()
+            if not was_visible:
+                self._refresh_history()
             return
         self.active_session_prog.hide()
         self.active_session_card.hide()
+        if was_visible:
+            self._refresh_history()
 
     def _return_to_active_session(self) -> None:
         if not self._source_kind:

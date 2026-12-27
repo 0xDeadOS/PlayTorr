@@ -69,10 +69,12 @@ class SourceOpenerMixin:
             self.lbl_input_feedback.setStyleSheet(
                 "color: #fb7185; font-size: 11px; border: none; background: transparent;"
             )
-            self.start_magnet_input.setStyleSheet("QLineEdit { border: 1px solid rgba(251, 113, 133, 0.75); }")
+            self.start_magnet_input.setStyleSheet(
+                "QLineEdit#startInput { border-color: rgba(251, 113, 133, 0.75); }"
+            )
         else:
             self.lbl_input_feedback.setStyleSheet(
-                "color: #38bdf8; font-size: 11px; border: none; background: transparent;"
+                "color: #5ab0ff; font-size: 11px; border: none; background: transparent;"
             )
             self.start_magnet_input.setStyleSheet("")
         self.lbl_input_feedback.setText(text)
@@ -251,22 +253,18 @@ class SourceOpenerMixin:
     def _on_start_magnet(self) -> None:
         self.open_target(self.start_magnet_input.text(), from_input=True)
 
-    def _pick_torrent_file(self) -> None:
+    def _pick_source_file(self) -> None:
+        video_exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))
         path, _ = QFileDialog.getOpenFileName(
-            self, "Открыть .torrent", self._get_last_open_dir(), "Торренты (*.torrent)"
+            self,
+            "Выбрать файл",
+            self._get_last_open_dir(),
+            f"Торренты и видео (*.torrent {video_exts});;Торренты (*.torrent);;Видео ({video_exts});;Все файлы (*)",
         )
         if path:
             self._remember_open_dir(path)
-            self.open_torrent_file(Path(path))
-
-    def _pick_local_video(self) -> None:
-        exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Открыть видео", self._get_last_open_dir(), f"Видео ({exts});;Все файлы (*)"
-        )
-        if path:
-            self._remember_open_dir(path)
-            self.open_local_video(Path(path))
+            self._clear_start_input_feedback()
+            self.open_target(path)
 
     def _open_download_dir(self) -> None:
         dl_dir = self.backend.store.get_download_dir()

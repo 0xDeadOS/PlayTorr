@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -12,17 +13,204 @@ from PySide6.QtWidgets import QDialog, QListWidgetItem, QMenu, QMessageBox
 
 from app import delete_managed_path, delete_managed_torrent
 from backend.state_store import is_position_completed
+from backend.titles import format_episode_label, pretty_title
 from desktop.dialogs import EpisodePickerDialog
 from desktop.icons import svg_icon
 from desktop.start_view import (
-    VIDEO_EXTS,
     HistoryItemWidget,
     _path_size_bytes,
     _reveal_in_explorer,
     format_bytes,
+    format_relative_time,
     format_time,
 )
 from desktop.styles import MENU_QSS
+
+
+def build_history_entries(
+    history_items: Iterable[dict[str, Any]],
+    resolve_torrent_copy: Callable[[dict[str, Any]], Path | None],
+    get_disk_size: Callable[[Path], int] | None = None,
+) -> list[dict[str, Any]]:
+    """Собирает и сортирует записи истории без создания Qt-виджетов."""
+    raw_entries: list[dict[str, Any]] = []
+    local_groups: dict[str, list[dict[str, Any]]] = {}
+
+    for item in history_items:
+        kind = str(item.get("source_kind") or "")
+        src = str(item.get("magnet_or_source") or "")
+        ih = str(item.get("info_hash") or "")
+        resolved_torrent: Path | None = None
+        if not kind:
+            if ih.lower().startswith("local:"):
+                kind = "local"
+            elif src.lower().startswith("magnet:"):
+                kind = "magnet"
+            elif item.get("torrent_file_path") or src.lower().endswith(".torrent"):
+                kind = "torrent_file"
+
+        if kind == "magnet":
+            if not src:
+                continue
+        elif kind == "torrent_file":
+            resolved_torrent = resolve_torrent_copy(item)
+            if resolved_torrent is None:
+                continue
+        elif kind == "local":
+            if not src or not Path(src).is_file():
+                continue
+        else:
+            continue
+
+        raw_title = str(item.get("name") or ih)
+        display_title, season, episode = pretty_title(raw_title)
+
+        raw_ep = str(item["episode_name"]) if item.get("episode_name") and kind != "local" else ""
+        ep_label = ""
+        if raw_ep:
+            ep_clean, ep_season, ep_episode = pretty_title(raw_ep)
+            if ep_season is not None or ep_episode is not None:
+                season = ep_season
+                episode = ep_episode
+                ep_label = format_episode_label(ep_season, ep_episode)
+            else:
+                ep_label = ep_clean
+        else:
+            ep_label = format_episode_label(season, episode)
+
+        pos_val = item.get("position_sec")
+        dur_val = item.get("duration_sec")
+        is_done = bool(item.get("completed") or is_position_completed(pos_val, dur_val))
+        has_resume = bool((not is_done) and pos_val and float(pos_val) >= 5.0)
+        progress_pct = 0
+        if is_done:
+            pos_txt = ""
+        elif has_resume:
+            p_f = float(pos_val)
+            if dur_val and float(dur_val) > 0:
+                d_f = float(dur_val)
+                pos_txt = f"{format_time(p_f)} / {format_time(d_f)}"
+                progress_pct = int(round(max(0.0, min(1.0, p_f / d_f)) * 100))
+            else:
+                pos_txt = format_time(p_f)
+        else:
+            pos_txt = "Начало"
+
+        disk_size_bytes = 0
+        managed_p_str = item.get("managed_path")
+        if kind in ("magnet", "torrent_file") and managed_p_str and get_disk_size is not None:
+            mp = Path(str(managed_p_str))
+            if mp.exists():
+                disk_size_bytes = get_disk_size(mp)
+
+        tooltip_title = f"{raw_title}\n{raw_ep}" if (raw_ep and raw_ep != raw_title) else raw_title
+
+        sub_parts = [p for p in (ep_label, pos_txt) if p]
+        if disk_size_bytes > 0:
+            sub_parts.append(format_bytes(disk_size_bytes))
+        subtitle = "  •  ".join(sub_parts)
+        ent: dict[str, Any] = {
+            "item": item,
+            "kind": kind,
+            "raw_title": raw_title,
+            "tooltip_title": tooltip_title,
+            "display_title": display_title,
+            "season": season,
+            "episode": episode,
+            "ep_label": ep_label,
+            "pos_txt": pos_txt,
+            "subtitle": subtitle,
+            "is_done": is_done,
+            "has_resume": has_resume,
+            "progress_pct": progress_pct,
+            "resolved_torrent": resolved_torrent,
+            "disk_size_bytes": disk_size_bytes,
+            "grouped_local_keys": None,
+            "grouped_local_folder": "",
+        }
+        if kind == "local":
+            folder_key = os.path.normcase(str(Path(src).parent.resolve()))
+            local_groups.setdefault(folder_key, []).append(ent)
+        else:
+            raw_entries.append(ent)
+
+    # Группировка локальных сериалов: >= 2 файла из одной папки -> одна карточка
+    entries: list[dict[str, Any]] = list(raw_entries)
+    for group_items in local_groups.values():
+        if len(group_items) == 1:
+            entries.append(group_items[0])
+            continue
+        group_items.sort(key=lambda e: float(e["item"].get("updated_at") or 0), reverse=True)
+        latest = dict(group_items[0])
+        folder_path = Path(str(latest["item"]["magnet_or_source"])).parent.resolve()
+        folder_clean, _, _ = pretty_title(folder_path.name)
+        ep_part = latest["ep_label"] or latest["display_title"]
+        latest["display_title"] = folder_clean or latest["display_title"]
+        latest["raw_title"] = str(folder_path)
+        latest["tooltip_title"] = str(folder_path)
+        sub_parts = [ep_part]
+        if latest["pos_txt"]:
+            sub_parts.append(latest["pos_txt"])
+        sub_parts.append(f"{len(group_items)} сер.")
+        latest["subtitle"] = "  •  ".join(sub_parts)
+        latest["grouped_local_keys"] = [
+            str(e["item"].get("info_hash") or "") for e in group_items if e["item"].get("info_hash")
+        ]
+        latest["grouped_local_folder"] = str(folder_path)
+        entries.append(latest)
+
+    # Незавершённые записи показываем выше просмотренных
+    entries.sort(key=lambda e: (1 if e["is_done"] else 0, -float(e["item"].get("updated_at") or 0)))
+    return entries
+
+
+def select_continue_entry(entries: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+    """Возвращает самую свежую по updated_at незавершённую запись или None."""
+    best: dict[str, Any] | None = None
+    best_ts = float("-inf")
+    for ent in entries:
+        if ent.get("is_done"):
+            continue
+        ts = float(ent["item"].get("updated_at") or 0.0)
+        if best is None or ts > best_ts:
+            best = ent
+            best_ts = ts
+    return best
+
+
+def build_history_payload(ent: dict[str, Any]) -> dict[str, Any]:
+    """Формирует словарь данных записи для открытия и контекстного меню."""
+    payload = dict(ent["item"])
+    payload["_resolved_kind"] = ent["kind"]
+    payload["_is_done"] = ent["is_done"]
+    payload["_has_resume"] = ent["has_resume"]
+    payload["_disk_size_bytes"] = ent["disk_size_bytes"]
+    if ent.get("grouped_local_keys"):
+        payload["_grouped_local_keys"] = ent["grouped_local_keys"]
+        payload["_grouped_local_folder"] = ent["grouped_local_folder"]
+    if ent.get("resolved_torrent") is not None:
+        payload["_resolved_torrent_path"] = str(ent["resolved_torrent"])
+    return payload
+
+
+def is_series_entry(ent: dict[str, Any], local_folder_has_multiple: bool = False) -> bool:
+    """Определяет, нужно ли показывать кнопку «Все серии» для записи."""
+    kind = ent.get("kind")
+    if kind == "local":
+        return bool(ent.get("grouped_local_folder")) or bool(local_folder_has_multiple)
+    if kind in ("magnet", "torrent_file"):
+        item = ent.get("item") or {}
+        if item.get("episodes_count") is not None:
+            try:
+                return int(item["episodes_count"]) > 1
+            except (TypeError, ValueError):
+                pass
+        if ent.get("season") is not None or ent.get("episode") is not None:
+            return True
+        if isinstance(item.get("episodes"), dict) and len(item["episodes"]) > 1:
+            return True
+        return False
+    return False
 
 
 class HistoryPanelMixin:
@@ -49,121 +237,76 @@ class HistoryPanelMixin:
 
     def _refresh_history(self) -> None:
         self.history_list.clear()
-        raw_entries: list[dict[str, Any]] = []
-        local_groups: dict[str, list[dict[str, Any]]] = {}
-        for item in self.backend.store.get_history():
-            kind = str(item.get("source_kind") or "")
-            src = str(item.get("magnet_or_source") or "")
-            ih = str(item.get("info_hash") or "")
-            resolved_torrent: Path | None = None
-            if not kind:
-                if ih.lower().startswith("local:"):
-                    kind = "local"
-                elif src.lower().startswith("magnet:"):
-                    kind = "magnet"
-                elif item.get("torrent_file_path") or src.lower().endswith(".torrent"):
-                    kind = "torrent_file"
+        entries = build_history_entries(
+            self.backend.store.get_history(),
+            self.backend.store.resolve_torrent_copy,
+            get_disk_size=self._cached_path_size_bytes,
+        )
 
-            if kind == "magnet":
-                if not src:
-                    continue
-            elif kind == "torrent_file":
-                resolved_torrent = self.backend.store.resolve_torrent_copy(item)
-                if resolved_torrent is None:
-                    continue
-            elif kind == "local":
-                if not src or not Path(src).is_file():
-                    continue
-            else:
-                continue
+        has_active_session = self._has_active_session() if hasattr(self, "_has_active_session") else False
+        continue_ent = None if has_active_session else select_continue_entry(entries)
 
-            raw_title = str(item.get("name") or ih)
-            display_title = raw_title
-            if kind == "local" and Path(raw_title).suffix.lower() in VIDEO_EXTS:
-                display_title = Path(raw_title).stem
-
-            ep_name = str(item["episode_name"]) if item.get("episode_name") and kind != "local" else ""
-            pos_val = item.get("position_sec")
-            dur_val = item.get("duration_sec")
-            is_done = bool(item.get("completed") or is_position_completed(pos_val, dur_val))
-            has_resume = bool((not is_done) and pos_val and float(pos_val) >= 5.0)
-            progress_pct = 0
-            if is_done:
-                pos_txt = ""
-            elif has_resume:
-                p_f = float(pos_val)
-                if dur_val and float(dur_val) > 0:
-                    d_f = float(dur_val)
-                    pos_txt = f"{format_time(p_f)} / {format_time(d_f)}"
-                    progress_pct = int(round(max(0.0, min(1.0, p_f / d_f)) * 100))
+        if continue_ent is not None and hasattr(self, "continue_card"):
+            c_item = continue_ent["item"]
+            c_kind = continue_ent["kind"]
+            c_payload = build_history_payload(continue_ent)
+            local_folder_str = ""
+            local_has_multiple = False
+            if c_kind == "local":
+                if continue_ent.get("grouped_local_folder"):
+                    local_folder_str = str(continue_ent["grouped_local_folder"])
+                    local_has_multiple = True
                 else:
-                    pos_txt = format_time(p_f)
+                    src = str(c_item.get("magnet_or_source") or "")
+                    if src:
+                        parent = Path(src).parent
+                        if len(self._scan_folder_videos(parent)) >= 2:
+                            local_folder_str = str(parent.resolve())
+                            local_has_multiple = True
+            show_episodes = is_series_entry(continue_ent, local_folder_has_multiple=local_has_multiple)
+
+            pos_val = c_item.get("position_sec")
+            dur_val = c_item.get("duration_sec")
+            dur_f = float(dur_val) if (dur_val and float(dur_val) > 0) else 0.0
+            if continue_ent["has_resume"]:
+                p_f = float(pos_val)
+                continue_btn_text = f"Продолжить с {format_time(p_f)}"
+                time_text = f"{format_time(p_f)} из {format_time(dur_f)}" if dur_f > 0 else format_time(p_f)
             else:
-                pos_txt = "Начало"
+                continue_btn_text = "Продолжить"
+                time_text = f"00:00 из {format_time(dur_f)}" if dur_f > 0 else "Начало"
+            show_progress = bool(continue_ent["progress_pct"] > 0 or dur_f > 0)
+            ago_text = format_relative_time(c_item.get("updated_at"))
 
-            disk_size_bytes = 0
-            managed_p_str = item.get("managed_path")
-            if kind in ("magnet", "torrent_file") and managed_p_str:
-                mp = Path(str(managed_p_str))
-                if mp.exists():
-                    disk_size_bytes = self._cached_path_size_bytes(mp)
+            self.continue_card.set_entry(
+                title=continue_ent["display_title"],
+                tooltip_title=continue_ent["tooltip_title"],
+                ep_label=continue_ent["ep_label"],
+                time_text=time_text,
+                ago_text=ago_text,
+                progress_pct=continue_ent["progress_pct"],
+                show_progress=show_progress,
+                continue_btn_text=continue_btn_text,
+                show_episodes=show_episodes,
+            )
+            self._continue_entry_data = c_payload
+            self._continue_episodes_folder = local_folder_str
+            self.continue_card.show()
+        else:
+            self._continue_entry_data = None
+            self._continue_episodes_folder = ""
+            if hasattr(self, "continue_card"):
+                self.continue_card.hide()
 
-            sub_parts = [p for p in (ep_name, pos_txt) if p]
-            if disk_size_bytes > 0:
-                sub_parts.append(format_bytes(disk_size_bytes))
-            subtitle = "  •  ".join(sub_parts)
-            ent = {
-                "item": item,
-                "kind": kind,
-                "raw_title": raw_title,
-                "display_title": display_title,
-                "pos_txt": pos_txt,
-                "subtitle": subtitle,
-                "is_done": is_done,
-                "has_resume": has_resume,
-                "progress_pct": progress_pct,
-                "resolved_torrent": resolved_torrent,
-                "disk_size_bytes": disk_size_bytes,
-                "grouped_local_keys": None,
-                "grouped_local_folder": "",
-            }
-            if kind == "local":
-                folder_key = os.path.normcase(str(Path(src).parent.resolve()))
-                local_groups.setdefault(folder_key, []).append(ent)
-            else:
-                raw_entries.append(ent)
-
-        # Группировка локальных сериалов: >= 2 файла из одной папки -> одна карточка
-        entries: list[dict[str, Any]] = list(raw_entries)
-        for group_items in local_groups.values():
-            if len(group_items) == 1:
-                entries.append(group_items[0])
-                continue
-            group_items.sort(key=lambda e: float(e["item"].get("updated_at") or 0), reverse=True)
-            latest = dict(group_items[0])
-            folder_path = Path(str(latest["item"]["magnet_or_source"])).parent.resolve()
-            ep_stem = latest["display_title"]
-            latest["display_title"] = folder_path.name or ep_stem
-            latest["raw_title"] = str(folder_path)
-            sub_parts = [ep_stem]
-            if latest["pos_txt"]:
-                sub_parts.append(latest["pos_txt"])
-            sub_parts.append(f"{len(group_items)} сер.")
-            latest["subtitle"] = "  •  ".join(sub_parts)
-            latest["grouped_local_keys"] = [str(e["item"].get("info_hash") or "") for e in group_items if e["item"].get("info_hash")]
-            latest["grouped_local_folder"] = str(folder_path)
-            entries.append(latest)
-
-        # Незавершённые записи показываем выше просмотренных
-        entries.sort(key=lambda e: (1 if e["is_done"] else 0, -float(e["item"].get("updated_at") or 0)))
-
-        total_count = len(entries)
+        recent_entries = [e for e in entries if e is not continue_ent]
+        total_all = len(entries)
+        recent_count = len(recent_entries)
         filter_kind = self._history_filter_kind
         query = self._history_search_query
         filter_active = (filter_kind != "all") or bool(query)
 
         filtered: list[dict[str, Any]] = []
-        for ent in entries:
+        for ent in recent_entries:
             if filter_kind == "torrents" and ent["kind"] not in ("magnet", "torrent_file"):
                 continue
             if filter_kind == "local" and ent["kind"] != "local":
@@ -177,27 +320,18 @@ class HistoryPanelMixin:
             filtered.append(ent)
 
         for ent in filtered:
-            item = ent["item"]
             kind = ent["kind"]
             display_title = ent["display_title"]
             subtitle = ent["subtitle"]
             is_done = ent["is_done"]
             progress_pct = ent["progress_pct"]
+            tooltip_title = ent["tooltip_title"]
             plain_label = f"{display_title} — {subtitle}" if subtitle else display_title
 
             li = QListWidgetItem(plain_label)
+            li.setToolTip(tooltip_title)
             li.setSizeHint(QSize(0, 68 if (not is_done and progress_pct > 0) else 62))
-            payload = dict(item)
-            payload["_resolved_kind"] = kind
-            payload["_is_done"] = is_done
-            payload["_has_resume"] = ent["has_resume"]
-            payload["_disk_size_bytes"] = ent["disk_size_bytes"]
-            if ent["grouped_local_keys"]:
-                payload["_grouped_local_keys"] = ent["grouped_local_keys"]
-                payload["_grouped_local_folder"] = ent["grouped_local_folder"]
-            if ent["resolved_torrent"] is not None:
-                payload["_resolved_torrent_path"] = str(ent["resolved_torrent"])
-            li.setData(Qt.ItemDataRole.UserRole, payload)
+            li.setData(Qt.ItemDataRole.UserRole, build_history_payload(ent))
             self.history_list.addItem(li)
 
             card = HistoryItemWidget(
@@ -206,37 +340,37 @@ class HistoryPanelMixin:
                 subtitle=subtitle,
                 progress_pct=progress_pct,
                 is_completed=is_done,
-                tooltip_title=ent["raw_title"],
+                tooltip_title=tooltip_title,
                 on_select=lambda _li=li: self.history_list.setCurrentItem(_li),
                 on_open=lambda _li=li: self._on_history_clicked(_li),
                 on_menu=lambda gpos, _li=li: self._open_history_menu(_li, gpos),
             )
+            card.setToolTip(tooltip_title)
             self.history_list.setItemWidget(li, card)
 
         if hasattr(self, "history_section"):
-            self.history_section.setVisible(total_count > 0)
+            self.history_section.setVisible(recent_count > 0)
         if hasattr(self, "history_empty_card"):
-            self.history_empty_card.setVisible(total_count == 0)
+            self.history_empty_card.setVisible(total_all == 0)
         if hasattr(self, "history_filter_bar"):
-            self.history_filter_bar.setVisible(total_count >= 5 or filter_active)
-        no_matches = (total_count > 0) and (len(filtered) == 0)
+            self.history_filter_bar.setVisible(total_all >= 5 or filter_active)
+        no_matches = (recent_count > 0) and (len(filtered) == 0)
         if hasattr(self, "history_no_matches_lbl"):
             self.history_no_matches_lbl.setVisible(no_matches)
         if hasattr(self, "history_list"):
             self.history_list.setVisible(not no_matches)
         if hasattr(self, "history_count_lbl"):
-            if filter_active and len(filtered) != total_count:
-                self.history_count_lbl.setText(f"{len(filtered)} / {total_count}")
+            if filter_active and len(filtered) != recent_count:
+                self.history_count_lbl.setText(f"{len(filtered)} / {recent_count}")
             else:
-                self.history_count_lbl.setText(str(total_count))
+                self.history_count_lbl.setText(str(recent_count))
 
-    def _on_history_clicked(
+    def _open_history_entry(
         self,
-        item: QListWidgetItem,
+        data: dict[str, Any] | None,
         force_picker: bool = False,
         start_from_zero: bool = False,
     ) -> None:
-        data = item.data(Qt.ItemDataRole.UserRole)
         if not data:
             return
         kind = data.get("_resolved_kind")
@@ -266,6 +400,38 @@ class HistoryPanelMixin:
                 self.open_local_video(lpath, start_from_zero=start_from_zero)
             else:
                 QMessageBox.warning(self, "Файл не найден", f"Видеофайл не найден:\n{lpath}")
+
+    def _on_history_clicked(
+        self,
+        item: QListWidgetItem,
+        force_picker: bool = False,
+        start_from_zero: bool = False,
+    ) -> None:
+        self._open_history_entry(
+            item.data(Qt.ItemDataRole.UserRole),
+            force_picker=force_picker,
+            start_from_zero=start_from_zero,
+        )
+
+    def _on_continue_card_play(self) -> None:
+        self._open_history_entry(self._continue_entry_data)
+
+    def _on_continue_card_episodes(self) -> None:
+        data = self._continue_entry_data
+        if not data:
+            return
+        kind = data.get("_resolved_kind")
+        if kind == "local":
+            folder = self._continue_episodes_folder or str(data.get("_grouped_local_folder") or "")
+            if folder:
+                self._pick_local_series_episode(folder)
+        elif kind in ("magnet", "torrent_file"):
+            self._open_history_entry(data, force_picker=True)
+
+    def _on_continue_card_menu(self, global_pos: QPoint) -> None:
+        if not self._continue_entry_data:
+            return
+        self._open_history_menu_for_data(self._continue_entry_data, global_pos)
 
     def _clear_history_item_files_only(self, data: dict[str, Any]) -> None:
         ih = str(data.get("info_hash") or "")
@@ -299,8 +465,8 @@ class HistoryPanelMixin:
             delete_managed_path(managed_p, allowed)
         self.backend.store.clear_managed_path(ih)
         self._disk_size_cache.pop(os.path.normcase(str(managed_p)), None)
-        self._refresh_history()
         self._refresh_active_session_banner()
+        self._refresh_history()
         self._refresh_start_footer()
 
     def _pick_local_series_episode(self, folder_str: str) -> None:
@@ -379,12 +545,11 @@ class HistoryPanelMixin:
                 allowed = self.backend.store.get_allowed_download_roots()
                 delete_managed_path(Path(managed_p), allowed)
                 self._disk_size_cache.pop(os.path.normcase(str(managed_p)), None)
-        self._refresh_history()
         self._refresh_active_session_banner()
+        self._refresh_history()
         self._refresh_start_footer()
 
-    def _open_history_menu(self, item: QListWidgetItem, global_pos: QPoint) -> None:
-        data = item.data(Qt.ItemDataRole.UserRole) or {}
+    def _open_history_menu_for_data(self, data: dict[str, Any], global_pos: QPoint) -> None:
         ih = str(data.get("info_hash") or "")
         kind = data.get("_resolved_kind")
         is_done = bool(data.get("_is_done"))
@@ -408,14 +573,14 @@ class HistoryPanelMixin:
 
         chosen = menu.exec(global_pos)
         if chosen is act_open:
-            self._on_history_clicked(item)
+            self._open_history_entry(data)
         elif act_restart is not None and chosen is act_restart:
-            self._on_history_clicked(item, start_from_zero=True)
+            self._open_history_entry(data, start_from_zero=True)
         elif act_pick_ep is not None and chosen is act_pick_ep:
             if grouped_folder:
                 self._pick_local_series_episode(grouped_folder)
             else:
-                self._on_history_clicked(item, force_picker=True)
+                self._open_history_entry(data, force_picker=True)
         elif chosen is act_reveal:
             target_p = None
             if kind == "local" and data.get("magnet_or_source"):
@@ -432,6 +597,9 @@ class HistoryPanelMixin:
             self._remove_history_item(data, delete_files=False)
         elif act_remove_files is not None and chosen is act_remove_files and ih:
             self._remove_history_item(data, delete_files=True)
+
+    def _open_history_menu(self, item: QListWidgetItem, global_pos: QPoint) -> None:
+        self._open_history_menu_for_data(item.data(Qt.ItemDataRole.UserRole) or {}, global_pos)
 
     def _on_history_context_menu(self, pos: QPoint) -> None:
         item = self.history_list.itemAt(pos)
