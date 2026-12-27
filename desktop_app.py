@@ -80,7 +80,7 @@ def _setup_streams_and_logging(data_dir: Path) -> None:
         handlers=[handler],
         force=True,
     )
-    stdio_logger = logging.getLogger("torrentvideop.stdio")
+    stdio_logger = logging.getLogger("playtorr.stdio")
     if sys.stdout is None:
         sys.stdout = _LoggerStream(stdio_logger, logging.INFO)  # type: ignore[assignment]
     if sys.stderr is None:
@@ -89,7 +89,7 @@ def _setup_streams_and_logging(data_dir: Path) -> None:
 
 def _instance_server_name(data_dir: Path) -> str:
     digest = hashlib.sha256(str(data_dir.resolve()).lower().encode("utf-8")).hexdigest()[:16]
-    return f"TorrentVideoP_IPC_{digest}"
+    return f"PlayTorr_IPC_{digest}"
 
 
 def _try_forward_to_running_instance(server_name: str, target: str | None) -> bool:
@@ -143,7 +143,7 @@ def main() -> int:
     data_dir = Path(args.data_dir) if args.data_dir else default_data
     download_dir = Path(args.download_dir) if args.download_dir else default_download
     _setup_streams_and_logging(data_dir)
-    logger = logging.getLogger("torrentvideop.desktop")
+    logger = logging.getLogger("playtorr.desktop")
 
     qt_app = QApplication(sys.argv[:1])
     qt_app.setApplicationName("PlayTorr")

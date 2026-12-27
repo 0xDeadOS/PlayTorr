@@ -316,7 +316,7 @@ def lookup_external_skip_segments(filename: str, duration_sec: float, timeout: f
         q = urllib.parse.urlencode({"q": clean, "limit": 1})
         req = urllib.request.Request(
             f"https://api.jikan.moe/v4/anime?{q}",
-            headers={"User-Agent": "TorrentVideoP/1.0"},
+            headers={"User-Agent": "PlayTorr/1.0"},
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -327,7 +327,7 @@ def lookup_external_skip_segments(filename: str, duration_sec: float, timeout: f
 
         # 2. Запрашиваем сегменты OP/ED у AniSkip
         url = f"https://api.aniskip.com/v2/skip-times/{mal_id}/{ep_num}?types=op&types=ed&types=recap&episodeLength={duration_sec:.1f}"
-        req2 = urllib.request.Request(url, headers={"User-Agent": "TorrentVideoP/1.0"})
+        req2 = urllib.request.Request(url, headers={"User-Agent": "PlayTorr/1.0"})
         with urllib.request.urlopen(req2, timeout=timeout) as resp2:
             skip_data = json.loads(resp2.read().decode("utf-8", errors="replace"))
         if not skip_data.get("found"):

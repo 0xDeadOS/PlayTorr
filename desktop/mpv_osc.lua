@@ -888,6 +888,14 @@ local function render()
         if (sb_hit or seeking) and duration > 0 then
             local ratio = math.max(0, math.min(1, (mx - sb_x) / sb_w))
             local hover_t = seeking and seek_preview_sec or (ratio * duration)
+            local now_hover = mp.get_time()
+            local hover_bucket = math.floor(hover_t)
+            if (not _tvp_hover_active) or (_tvp_last_hover_bucket ~= hover_bucket) or (now_hover - (_tvp_last_hover_ts or 0) >= 0.12) then
+                _tvp_hover_active = true
+                _tvp_last_hover_bucket = hover_bucket
+                _tvp_last_hover_ts = now_hover
+                mp.commandv("script-message", "tvp-action", "seek-hover", string.format("%.2f", hover_t), string.format("%.4f", ratio))
+            end
             local ch = chapter_at(hover_t)
             local tip = format_time(hover_t)
             if ch and ch.title and ch.title ~= "" and ch.title ~= "(unnamed)" then
@@ -903,6 +911,10 @@ local function render()
             draw_rounded_rect(lines, tx, ty, tip_w, tip_h, 6, COL_BAR_BG, 30, COL_WHITE, 200, 1)
             draw_text(lines, tx + tip_w / 2, ty + tip_h / 2, tip, 5, fs_small, COL_TEXT, true, 0)
             draw_rect(lines, sb_x + (seeking and pos_ratio or ratio) * sb_w, sb_y, 1.5, prog_h, COL_WHITE, 110)
+        elseif _tvp_hover_active then
+            _tvp_hover_active = false
+            _tvp_last_hover_bucket = nil
+            mp.commandv("script-message", "tvp-action", "seek-hover-end")
         end
     end
 
@@ -1359,10 +1371,15 @@ local function on_mouse_move(mx, my)
         end
     end
 
-    if hold_timer and not hold_active then
-        if math.abs(last_mouse_x - press_x) + math.abs(last_mouse_y - press_y) > 8 then
-            hold_timer:kill()
-            hold_timer = nil
+    if press_on_video and not hold_active then
+        if math.abs(last_mouse_x - press_x) + math.abs(last_mouse_y - press_y) > 6 then
+            if hold_timer then
+                hold_timer:kill()
+                hold_timer = nil
+            end
+            press_on_video = false
+            send_action("start-window-drag")
+            return
         end
     end
     bump_visibility()
@@ -1385,7 +1402,8 @@ local function on_mouse_down(btn, mx, my)
     if btn == "right" then
         local b = hit_test(last_mouse_x, last_mouse_y)
         if not b then
-            send_action("context-menu")
+            mp.command("cycle pause")
+            bump_visibility()
             return
         end
         if b.id == "menu-audio" then
@@ -1576,11 +1594,7 @@ local function on_mouse_up(btn, mx, my)
     end
     if press_on_video then
         press_on_video = false
-        if click_timer then click_timer:kill() end
-        click_timer = mp.add_timeout(0.22, function()
-            click_timer = nil
-            mp.command("cycle pause")
-        end)
+        if click_timer then click_timer:kill(); click_timer = nil end
     end
 end
 

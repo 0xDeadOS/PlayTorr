@@ -55,7 +55,7 @@
 - **Локальные папки как плейлист:** откройте любой файл из папки с сериалом — соседние серии автоматически соберутся в список.
 - **Drag & Drop всего подряд:** перетаскивайте в окно `.torrent`-файлы, `magnet:`-ссылки, локальные видео, папки и внешние субтитры `.srt`/`.ass`/`.vtt` прямо поверх кадра. Есть кнопка «Вставить» / `Ctrl+V`.
 - **Опциональный `AniSkip`:** поиск таймкодов `OP`/`ED` (выключен по умолчанию ради приватности — включается в настройках).
-- **Безопасный кэш и портативность:** очистка кэша удаляет строго файлы раздач плеера и служебные `.parts`, не трогая ваши файлы. При запуске из защищённых папок (например, `Program Files`) `data/` и `downloads/` автоматически переносятся в `%LOCALAPPDATA%\TorrentVideoP`.
+- **Безопасный кэш и портативность:** очистка кэша удаляет строго файлы раздач плеера и служебные `.parts`, не трогая ваши файлы. При запуске из защищённых папок (например, `Program Files`) `data/` и `downloads/` автоматически переносятся в `%LOCALAPPDATA%\PlayTorr` (с автоматической миграцией существующих данных из `%LOCALAPPDATA%\TorrentVideoP`).
 - **Надёжность:** `Single-Instance`, ротация логов (`RotatingFileHandler`) и полная блокировка раздачи (seeding) после завершения загрузки, пока вы сами её не включите.
 
 ---
@@ -104,17 +104,20 @@ flowchart LR
 ### Требования
 - **Windows 10 / 11** (64-bit)
 - **Python 3.12+** (для запуска из исходников или сборки `.exe`)
+- **`mpv.exe`** (64-bit сборка для Windows) — необходим для запуска из исходников и для сборки автономного `.exe`.
+  - Положите `mpv.exe` в `vendor/mpv/mpv.exe` (либо установите `mpv` в `PATH`, например через Chocolatey: `choco install mpvio.install`).
 
 ### Запуск из исходников
 ```powershell
 git clone https://github.com/0xDeadOS/PlayTorr.git
 cd PlayTorr
 python -m pip install -r requirements.txt
+# Убедитесь, что vendor/mpv/mpv.exe присутствует (или mpv доступен в PATH)
 python desktop_app.py
 ```
 
 ### Запуск готовой сборки
-Если проект уже собран в `dist/TorrentVideoP/`, просто запустите `dist\TorrentVideoP\TorrentVideoP.exe` или `start.bat`.
+Если проект уже собран в `dist/PlayTorr/`, просто запустите `dist\PlayTorr\PlayTorr.exe` или `start.bat`.
 
 > Можно сразу передать `.torrent`-файл, `magnet:`-ссылку, локальный видеофайл или папку аргументом командной строки — или просто перетащить в окно.
 
@@ -124,20 +127,22 @@ python desktop_app.py
 
 ```powershell
 python -m pip install -r requirements.txt
+# Для сборки требуется vendor/mpv/mpv.exe (или системный mpv в PATH / Chocolatey)
 python build_exe.py
 ```
 
-Собранное приложение появится в `dist/TorrentVideoP/TorrentVideoP.exe` (включая встроенный `mpv`, `mpv_osc.lua`, иконки и `libtorrent`). При пересборке папки `data/` и `downloads/` автоматически сохраняются и возвращаются на место.
+Собранное приложение появится в `dist/PlayTorr/PlayTorr.exe` (включая встроенный `mpv`, `mpv_osc.lua`, иконки и `libtorrent`). При пересборке папки `data/` и `downloads/` автоматически сохраняются и возвращаются на место.
 
 ---
 
 ## ✅ Проверка и тесты
 
 ```powershell
+python -m pytest -v
 python tests/verify_desktop.py
 ```
 
-Скрипт проверяет `smart_features`, векторные SVG-иконки и геометрию HUD, `HEAD /api/raw`, переиспользование торрентов, **Next-Episode Prefetch**, индекс `MP4`, автовозобновление, запуск встроенного `mpv` и `--self-test` собранного `.exe`.
+`pytest` проверяет хранилище `StateStore`, безопасность очистки кэша и квоты, декодирование и подбор субтитров, а также исправления воспроизведения. `tests/verify_desktop.py` запускает интеграционные проверки `smart_features`, векторных SVG-иконок и геометрии HUD, `HEAD /api/raw`, переиспользования торрентов, **Next-Episode Prefetch**, индекса `MP4`, автовозобновления, встроенного `mpv` и `--self-test` собранного `.exe`.
 
 ---
 

@@ -36,6 +36,11 @@ from desktop.start_view import (
     format_time,
 )
 from desktop.styles import APP_QSS
+from desktop.win_associations import (
+    are_associations_registered,
+    register_file_associations,
+    unregister_file_associations,
+)
 
 
 def _plural_video_files(count: int) -> str:
@@ -152,6 +157,8 @@ class EpisodePickerDialog(QDialog):
         super().__init__(parent)
         self._episodes = list(episodes)
         self._selected_ep: dict[str, Any] | None = None
+        self._allow_full_download = bool(info_hash)
+        self._full_download_checks: dict[int, QCheckBox] = {}
         self.setWindowTitle("Выбор файла для просмотра")
         self.setMinimumSize(560, 440)
         self.resize(620, 500)
@@ -223,6 +230,15 @@ class EpisodePickerDialog(QDialog):
                 resume_text=resume_txt,
                 tooltip_text=tooltip_name,
             )
+            if self._allow_full_download:
+                cb = QCheckBox()
+                cb.setToolTip("Скачать этот файл полностью в фоне")
+                cb.setChecked(bool(ep.get("is_full_download", False)))
+                cb.setStyleSheet("QCheckBox { background: transparent; margin-right: 4px; }")
+                row_layout = row_widget.layout()
+                if row_layout is not None:
+                    row_layout.addWidget(cb, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self._full_download_checks[f_idx] = cb
             self.list_widget.setItemWidget(li, row_widget)
             if default_file_index is not None and f_idx == int(default_file_index):
                 default_row = idx
@@ -231,6 +247,12 @@ class EpisodePickerDialog(QDialog):
             self.list_widget.setCurrentRow(default_row)
 
         footer = QHBoxLayout()
+        if self._allow_full_download and len(self._episodes) > 0:
+            self.btn_select_all_dl = QPushButton("Скачать весь сезон")
+            self.btn_select_all_dl.setMinimumHeight(36)
+            self.btn_select_all_dl.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_select_all_dl.clicked.connect(self._toggle_all_full_download)
+            footer.addWidget(self.btn_select_all_dl)
         footer.addStretch()
         btn_cancel = QPushButton("Отмена")
         btn_cancel.setMinimumHeight(36)
@@ -268,6 +290,20 @@ class EpisodePickerDialog(QDialog):
         if cur is not None and not cur.isHidden():
             self._selected_ep = cur.data(Qt.ItemDataRole.UserRole)
             self.accept()
+
+    def _toggle_all_full_download(self) -> None:
+        if not self._full_download_checks:
+            return
+        all_checked = all(cb.isChecked() for cb in self._full_download_checks.values())
+        target = not all_checked
+        for cb in self._full_download_checks.values():
+            cb.setChecked(target)
+        if hasattr(self, "btn_select_all_dl"):
+            self.btn_select_all_dl.setText("Снять выделение" if target else "Скачать весь сезон")
+
+    def selected_full_download_file_indices(self) -> list[int]:
+        """Возвращает индексы файлов, отмеченных для полного фонового скачивания."""
+        return sorted(fi for fi, cb in self._full_download_checks.items() if cb.isChecked())
 
     def selected_file_index(self) -> int | None:
         if not self._selected_ep:
@@ -345,6 +381,25 @@ class SettingsDialog(QDialog):
         self.aniskip_cb.setChecked(bool(settings.get("aniskip_enabled", False)))
         dl_l.addWidget(self.aniskip_cb)
 
+        self.hdr_cb = QCheckBox("Настоящий HDR-вывод (mpv gpu-next, применится после перезапуска)")
+        self.hdr_cb.setChecked(bool(settings.get("hdr_enabled", False)))
+        dl_l.addWidget(self.hdr_cb)
+
+        assoc_row = QHBoxLayout()
+        assoc_row.setSpacing(8)
+        self.btn_assoc_register = QPushButton("Ассоциировать .torrent и magnet:")
+        self.btn_assoc_register.setMinimumHeight(32)
+        self.btn_assoc_register.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_assoc_register.clicked.connect(self._register_associations)
+        self.btn_assoc_remove = QPushButton("Удалить ассоциации")
+        self.btn_assoc_remove.setMinimumHeight(32)
+        self.btn_assoc_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_assoc_remove.clicked.connect(self._unregister_associations)
+        assoc_row.addWidget(self.btn_assoc_register, 1)
+        assoc_row.addWidget(self.btn_assoc_remove)
+        dl_l.addLayout(assoc_row)
+        self._sync_assoc_buttons()
+
         layout.addWidget(dl_card)
 
         net_card = QFrame()
@@ -408,6 +463,37 @@ class SettingsDialog(QDialog):
         langs_row.addLayout(a_col, 1)
         langs_row.addLayout(s_col, 1)
         nc_l.addLayout(langs_row)
+
+        vpn_row = QHBoxLayout()
+        vpn_row.setSpacing(8)
+        lbl_iface = QLabel("Интерфейс (VPN):")
+        lbl_iface.setStyleSheet("color: #8f96a3; font-size: 11px; border: none; background: transparent;")
+        self.net_iface_input = QLineEdit(str(settings.get("network_interface", "")))
+        self.net_iface_input.setPlaceholderText("Все интерфейсы")
+        self.net_iface_input.setFixedHeight(32)
+
+        lbl_port = QLabel("Порт:")
+        lbl_port.setStyleSheet("color: #8f96a3; font-size: 11px; border: none; background: transparent;")
+        self.listen_port_spin = QSpinBox()
+        self.listen_port_spin.setRange(1024, 65535)
+        self.listen_port_spin.setValue(max(1024, min(65535, int(settings.get("listen_port", 6881) or 6881))))
+
+        lbl_enc = QLabel("Шифрование:")
+        lbl_enc.setStyleSheet("color: #8f96a3; font-size: 11px; border: none; background: transparent;")
+        self.enc_combo = QComboBox()
+        for e_label, e_val in (("Включено", "enabled"), ("Принудительно", "forced"), ("Выключено", "disabled")):
+            self.enc_combo.addItem(e_label, e_val)
+        saved_enc = str(settings.get("encryption_mode", "enabled") or "enabled").lower()
+        enc_idx = self.enc_combo.findData(saved_enc)
+        self.enc_combo.setCurrentIndex(enc_idx if enc_idx >= 0 else 0)
+
+        vpn_row.addWidget(lbl_iface)
+        vpn_row.addWidget(self.net_iface_input, 1)
+        vpn_row.addWidget(lbl_port)
+        vpn_row.addWidget(self.listen_port_spin)
+        vpn_row.addWidget(lbl_enc)
+        vpn_row.addWidget(self.enc_combo)
+        nc_l.addLayout(vpn_row)
         layout.addWidget(net_card)
 
         cache_card = QFrame()
@@ -553,24 +639,58 @@ class SettingsDialog(QDialog):
         else:
             QMessageBox.information(self, "Готово", f"Кэш очищен. Освобождено: {format_bytes(freed)}")
 
+    def _sync_assoc_buttons(self) -> None:
+        if not hasattr(self, "btn_assoc_register") or not hasattr(self, "btn_assoc_remove"):
+            return
+        reg = are_associations_registered()
+        self.btn_assoc_remove.setEnabled(reg)
+
+    def _register_associations(self) -> None:
+        try:
+            register_file_associations()
+            self._sync_assoc_buttons()
+            QMessageBox.information(
+                self,
+                "Готово",
+                "PlayTorr зарегистрирован для файлов .torrent и ссылок magnet: (в HKCU).",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка", f"Не удалось зарегистрировать ассоциации: {exc}")
+
+    def _unregister_associations(self) -> None:
+        try:
+            unregister_file_associations()
+            self._sync_assoc_buttons()
+            QMessageBox.information(self, "Готово", "Ассоциации .torrent и magnet: удалены.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка", f"Не удалось удалить ассоциации: {exc}")
+
     def _save(self) -> None:
         quota_gb = int(self.quota_combo.currentData() or 0)
         dl_kbps = int(self.dl_limit_spin.value())
         ul_kbps = int(self.ul_limit_spin.value())
+        net_iface = self.net_iface_input.text().strip()
+        listen_port = int(self.listen_port_spin.value())
+        enc_mode = str(self.enc_combo.currentData() or "enabled")
         updated = self.backend.store.update_settings(
             download_dir=self.dir_input.text().strip() or None,
             cleanup_on_exit=self.cleanup_cb.isChecked(),
             seeding_enabled=self.seeding_cb.isChecked(),
             aniskip_enabled=self.aniskip_cb.isChecked(),
+            hdr_enabled=self.hdr_cb.isChecked(),
             cache_quota_gb=quota_gb,
             download_limit_kbps=dl_kbps,
             upload_limit_kbps=ul_kbps,
             preferred_audio_langs=self.pref_audio_input.text().strip(),
             preferred_sub_langs=self.pref_sub_input.text().strip(),
+            network_interface=net_iface,
+            listen_port=listen_port,
+            encryption_mode=enc_mode,
         )
         self.backend.call_sync(self.backend.torrent.set_download_dir, self.backend.store.get_download_dir())
         self.backend.call_sync(self.backend.torrent.set_seeding_enabled, bool(updated.get("seeding_enabled", False)))
         self.backend.call_sync(self.backend.torrent.set_speed_limits, dl_kbps, ul_kbps)
+        self.backend.call_sync(self.backend.torrent.set_network_settings, net_iface, listen_port, enc_mode)
         if quota_gb > 0:
             threading.Thread(
                 target=self.backend.enforce_cache_quota_sync,

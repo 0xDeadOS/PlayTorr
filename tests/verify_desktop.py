@@ -1,4 +1,4 @@
-"""Проверки нативного приложения TorrentVideoP (.exe), smart_features, HEAD и Next-Episode Prefetch."""
+"""Проверки нативного приложения PlayTorr (.exe), smart_features, HEAD и Next-Episode Prefetch."""
 
 from __future__ import annotations
 
@@ -360,10 +360,10 @@ def test_ui_geometry_and_icons() -> None:
         st2.remove_history_entry("deadbeef00")
         assert not t_copy.exists(), "При удалении из истории должен удаляться кэшированный .torrent"
 
-        # Проверка переносимости TorrentVideoP.spec
-        spec_text = (PROJECT_ROOT / "TorrentVideoP.spec").read_text(encoding="utf-8")
+        # Проверка переносимости PlayTorr.spec
+        spec_text = (PROJECT_ROOT / "PlayTorr.spec").read_text(encoding="utf-8")
         assert "SPECPATH" in spec_text and "C:/" not in spec_text and "Users" not in spec_text, (
-            "TorrentVideoP.spec должен использовать относительные пути через SPECPATH"
+            "PlayTorr.spec должен использовать относительные пути через SPECPATH"
         )
 
         win.close()

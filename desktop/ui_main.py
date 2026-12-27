@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
 from app import (
     EmbeddedBackendServer,
     delete_managed_path,
+    delete_managed_torrent,
 )
 from backend.smart_features import (
     SPEED_LADDER,
@@ -71,6 +72,7 @@ from backend.torrent_manager import (
 from desktop.dialogs import EpisodePickerDialog, SettingsDialog
 from desktop.icons import svg_icon, svg_pixmap
 from desktop.mpv_controller import MpvController
+from desktop.thumbnail_service import ThumbnailService
 from desktop.start_view import (
     SUB_EXTS,
     VIDEO_EXTS,
@@ -86,7 +88,7 @@ from desktop.start_view import (
 )
 from desktop.styles import APP_QSS, MENU_QSS
 
-logger = logging.getLogger("torrentvideop.ui")
+logger = logging.getLogger("playtorr.ui")
 
 # Windows Virtual-Key коды для раскладконезависимых хоткеев (ЙЦУКЕН <-> QWERTY)
 _VK_TO_KEY = {
@@ -111,94 +113,13 @@ _VK_TO_KEY = {
 }
 
 
-class VideoSurface(QWidget):
-    """Поверхность вывода видео mpv (--wid), пробрасывающая мышь и клавиши в Lua-OSC."""
-
-    def __init__(self, main_window: MainWindow) -> None:
-        super().__init__(main_window)
-        self.main_window = main_window
-        self._last_move_ts = 0.0
-        self._left_down = False
-        self.setStyleSheet("background: #000000;")
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
-        self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setAcceptDrops(True)
-
-    def _norm(self, pos) -> tuple[float, float]:
-        w = max(1, self.width())
-        h = max(1, self.height())
-        nx = max(0.0, min(1.0, float(pos.x()) / w))
-        ny = max(0.0, min(1.0, float(pos.y()) / h))
-        return nx, ny
-
-    def _osc_active(self) -> bool:
-        return bool(self.main_window._native_osc and self.main_window._mode == "player")
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._osc_active():
-            self.unsetCursor()
-            now = time.monotonic()
-            if self._left_down or (now - self._last_move_ts) >= 0.016:
-                self._last_move_ts = now
-                nx, ny = self._norm(event.position())
-                self.main_window.mpv.send_osc_mouse("move", nx, ny)
-        super().mouseMoveEvent(event)
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:
-        if self._osc_active():
-            self.setFocus()
-            self.unsetCursor()
-            nx, ny = self._norm(event.position())
-            if event.button() == Qt.MouseButton.LeftButton:
-                self._left_down = True
-                self.main_window.mpv.send_osc_mouse("down", nx, ny, "left")
-            elif event.button() == Qt.MouseButton.RightButton:
-                self.main_window.mpv.send_osc_mouse("down", nx, ny, "right")
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if self._osc_active():
-            nx, ny = self._norm(event.position())
-            if event.button() == Qt.MouseButton.LeftButton:
-                self._left_down = False
-                self.main_window.mpv.send_osc_mouse("up", nx, ny, "left")
-            elif event.button() == Qt.MouseButton.RightButton:
-                self.main_window.mpv.send_osc_mouse("up", nx, ny, "right")
-        super().mouseReleaseEvent(event)
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if self._osc_active() and event.button() == Qt.MouseButton.LeftButton:
-            nx, ny = self._norm(event.position())
-            self.main_window.mpv.send_osc_mouse("dbl", nx, ny, "left")
-        super().mouseDoubleClickEvent(event)
-
-    def wheelEvent(self, event: QWheelEvent) -> None:
-        if self._osc_active():
-            nx, ny = self._norm(event.position())
-            delta = "1" if event.angleDelta().y() > 0 else "-1"
-            self.main_window.mpv.send_osc_mouse("wheel", nx, ny, delta)
-            return
-        super().wheelEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self._left_down = False
-        self.unsetCursor()
-        if self._osc_active():
-            self.main_window.mpv.send_osc_mouse("leave", -1.0, -1.0)
-        super().leaveEvent(event)
-
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        self.main_window.dragEnterEvent(event)
-
-    def dropEvent(self, event: QDropEvent) -> None:
-        self.main_window.dropEvent(event)
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        self.main_window.keyPressEvent(event)
+from desktop.history_panel import HistoryPanelMixin
+from desktop.playback_controller import PlaybackControllerMixin
+from desktop.source_opener import SourceOpenerMixin
+from desktop.video_surface import VideoSurface
 
 
-class MainWindow(QMainWindow):
+class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, QMainWindow):
     """Главное нативное окно PlayTorr."""
 
     externalSkipReady = Signal(str, list)  # source_key, chapters
@@ -281,7 +202,7 @@ class MainWindow(QMainWindow):
         self._resume_fallback_tried = False
         self._episode_completed = False
         self._next_ep_countdown = 0
-        self._temp_subs_dir = Path(tempfile.gettempdir()) / "torrentvideop_subs"
+        self._temp_subs_dir = Path(tempfile.gettempdir()) / "playtorr_subs"
         self._cleanup_old_temp_subs()
 
         # Состояние нативного OSC внутри mpv (desktop/mpv_osc.lua)
@@ -677,6 +598,35 @@ class MainWindow(QMainWindow):
         dnd_l.addWidget(dnd_sub)
         self.dnd_overlay.hide()
 
+        # Всплывающая миниатюра над seekbar для уже скачанных участков
+        self._thumb_service = ThumbnailService(self)
+        self._thumb_service.thumbnailReady.connect(self._on_thumbnail_ready)
+        self._thumb_hover_ratio = 0.0
+        self._thumb_hover_bucket = -1
+        self._thumb_popup = QFrame(self)
+        self._thumb_popup.setWindowFlags(
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self._thumb_popup.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._thumb_popup.setStyleSheet(
+            "QFrame { background: rgba(12, 15, 22, 238); border: 1px solid rgba(255,255,255,0.18); border-radius: 6px; }"
+        )
+        tp_l = QVBoxLayout(self._thumb_popup)
+        tp_l.setContentsMargins(4, 4, 4, 4)
+        tp_l.setSpacing(2)
+        self._thumb_img_lbl = QLabel()
+        self._thumb_img_lbl.setFixedSize(208, 117)
+        self._thumb_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb_img_lbl.setStyleSheet("border: none; background: #000000; border-radius: 4px;")
+        self._thumb_time_lbl = QLabel("")
+        self._thumb_time_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb_time_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #e2e8f0; border: none; background: transparent;")
+        tp_l.addWidget(self._thumb_img_lbl)
+        tp_l.addWidget(self._thumb_time_lbl)
+        self._thumb_popup.hide()
+
     def _wire_signals(self) -> None:
         self.mpv.positionChanged.connect(self._on_position)
         self.mpv.durationChanged.connect(self._on_duration)
@@ -694,11 +644,48 @@ class MainWindow(QMainWindow):
         self.subtitleDownloaded.connect(self._on_subtitle_downloaded)
         self.torrentUrlFetched.connect(self._on_torrent_url_fetched)
 
+    def _on_thumbnail_ready(self, source_key: str, bucket_sec: int, image_path: str) -> None:
+        if source_key != self._source_key or bucket_sec != self._thumb_hover_bucket:
+            return
+        if self._mode != "player" or not Path(image_path).is_file():
+            return
+        self._show_thumb_popup(image_path, float(bucket_sec), self._thumb_hover_ratio)
+
+    def _show_thumb_popup(self, image_path: str, target_sec: float, ratio: float) -> None:
+        from PySide6.QtGui import QPixmap
+
+        pix = QPixmap(image_path)
+        if pix.isNull():
+            return
+        self._thumb_img_lbl.setPixmap(
+            pix.scaled(
+                self._thumb_img_lbl.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        self._thumb_time_lbl.setText(format_time(target_sec))
+        self._thumb_popup.adjustSize()
+        surf_pos = self.video_surface.mapToGlobal(QPoint(0, 0))
+        surf_w = max(1, self.video_surface.width())
+        surf_h = max(1, self.video_surface.height())
+        px = int(surf_pos.x() + ratio * surf_w - self._thumb_popup.width() / 2)
+        px = max(surf_pos.x() + 8, min(surf_pos.x() + surf_w - self._thumb_popup.width() - 8, px))
+        py = int(surf_pos.y() + surf_h - 108 - self._thumb_popup.height())
+        self._thumb_popup.move(px, max(surf_pos.y() + 8, py))
+        self._thumb_popup.show()
+
+    def _hide_thumb_popup(self) -> None:
+        self._thumb_hover_bucket = -1
+        if hasattr(self, "_thumb_popup"):
+            self._thumb_popup.hide()
+
     def ensure_mpv_started(self) -> None:
         if self._mpv_started:
             return
         hwnd = int(self.video_surface.winId())
-        self.mpv.start(hwnd, native_osc=True)
+        hdr_enabled = bool(self.backend.store.get_settings().get("hdr_enabled", False))
+        self.mpv.start(hwnd, native_osc=True, hdr_enabled=hdr_enabled)
         self._mpv_started = True
         self.mpv.set_volume(self._saved_volume)
         if self._saved_muted:
@@ -741,539 +728,6 @@ class MainWindow(QMainWindow):
                     self._remove_history_item(cur.data(Qt.ItemDataRole.UserRole) or {}, delete_files=False)
                     return True
         return super().eventFilter(watched, event)
-
-    # --- Открытие раздач и файлов ---
-
-    def _get_last_open_dir(self) -> str:
-        raw = str(self.backend.store.get_settings().get("last_open_dir") or "").strip()
-        if raw:
-            try:
-                p = Path(raw)
-                if p.is_dir():
-                    return str(p)
-            except OSError:
-                pass
-        return ""
-
-    def _remember_open_dir(self, file_path: str | Path) -> None:
-        try:
-            parent = Path(file_path).resolve().parent
-            if parent.is_dir():
-                self.backend.store.update_settings(last_open_dir=str(parent))
-        except OSError:
-            pass
-
-    def _set_start_input_feedback(self, text: str, is_error: bool = True) -> None:
-        if not text:
-            self._clear_start_input_feedback()
-            return
-        self._input_feedback_is_error = bool(is_error)
-        if is_error:
-            self.lbl_input_feedback.setStyleSheet(
-                "color: #fb7185; font-size: 11px; border: none; background: transparent;"
-            )
-            self.start_magnet_input.setStyleSheet("QLineEdit { border: 1px solid rgba(251, 113, 133, 0.75); }")
-        else:
-            self.lbl_input_feedback.setStyleSheet(
-                "color: #38bdf8; font-size: 11px; border: none; background: transparent;"
-            )
-            self.start_magnet_input.setStyleSheet("")
-        self.lbl_input_feedback.setText(text)
-        self.lbl_input_feedback.show()
-
-    def _clear_start_input_feedback(self) -> None:
-        self._input_feedback_is_error = False
-        self.lbl_input_feedback.clear()
-        self.lbl_input_feedback.hide()
-        self.start_magnet_input.setStyleSheet("")
-
-    def _on_start_input_text_changed(self, _text: str) -> None:
-        if self._input_feedback_is_error:
-            self._clear_start_input_feedback()
-        if not self.btn_start_go.isEnabled():
-            self._url_fetch_seq += 1
-            self.btn_start_go.setEnabled(True)
-            self._clear_start_input_feedback()
-
-    def _show_open_error(self, message: str, inline: bool = False) -> None:
-        if inline or self._mode == "start":
-            self._set_start_input_feedback(message, is_error=True)
-        else:
-            QMessageBox.warning(self, "Ошибка открытия", message)
-
-    def open_target(self, target: str, from_input: bool = False) -> bool:
-        t = (target or "").strip()
-        if not t:
-            if from_input:
-                self._show_open_error("Введите magnet-ссылку, URL на .torrent или путь к видео", inline=True)
-            return False
-        if t.lower().startswith("magnet:"):
-            if extract_info_hash_from_magnet(t) is None:
-                self._show_open_error("Некорректная magnet-ссылка (не найден info_hash)", inline=from_input)
-                return False
-            if from_input:
-                self.start_magnet_input.clear()
-                self._clear_start_input_feedback()
-            self.open_magnet(t)
-            return True
-        if t.lower().startswith(("http://", "https://")):
-            self._open_torrent_url(t, from_input=from_input)
-            return True
-        clean_path_str = t.strip('"').strip("'")
-        try:
-            p = Path(clean_path_str)
-            is_dir = p.is_dir()
-            is_file = p.is_file()
-        except OSError:
-            is_dir = False
-            is_file = False
-        if is_dir:
-            videos = self._scan_folder_videos(p)
-            if videos:
-                if from_input:
-                    self.start_magnet_input.clear()
-                    self._clear_start_input_feedback()
-                self.open_local_video(videos[0])
-                return True
-            self._show_open_error(f"В папке не найдено видеофайлов: {p.name or p}", inline=from_input)
-            return False
-        if is_file:
-            ext = p.suffix.lower()
-            if ext == ".torrent":
-                if from_input:
-                    self.start_magnet_input.clear()
-                    self._clear_start_input_feedback()
-                self.open_torrent_file(p)
-                return True
-            if ext in SUB_EXTS and self._mode == "player":
-                self.ensure_mpv_started()
-                self.mpv.add_subtitle(str(p.resolve()), title=p.name, select=True)
-                self._show_osd(f"Субтитры подключены: {p.name}")
-                return True
-            if ext in VIDEO_EXTS:
-                if from_input:
-                    self.start_magnet_input.clear()
-                    self._clear_start_input_feedback()
-                self.open_local_video(p)
-                return True
-            self._show_open_error(f"Неподдерживаемый тип файла: {p.name}", inline=from_input)
-            return False
-        self._show_open_error(
-            "Не удалось распознать ссылку или путь. Укажите magnet:, URL на .torrent или путь к файлу.",
-            inline=from_input,
-        )
-        return False
-
-    def _scan_folder_videos(self, folder: Path) -> list[Path]:
-        if not folder.is_dir():
-            return []
-        files: list[Path] = []
-        try:
-            for entry in folder.iterdir():
-                if entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
-                    files.append(entry.resolve())
-        except OSError:
-            return []
-        files.sort(key=lambda p: _natural_sort_key(p.name))
-        return files
-
-    def _paste_from_clipboard(self) -> None:
-        text = (QGuiApplication.clipboard().text() or "").strip()
-        if not text:
-            self._set_start_input_feedback("Буфер обмена пуст", is_error=True)
-            return
-        self.start_magnet_input.setText(text)
-        self.start_magnet_input.setFocus()
-        low = text.lower()
-        clean = text.strip('"').strip("'")
-        try:
-            looks_valid = (
-                low.startswith(("magnet:", "http://", "https://"))
-                or Path(clean).exists()
-            )
-        except OSError:
-            looks_valid = False
-        if not looks_valid:
-            self._set_start_input_feedback(
-                "Проверьте строку: ожидается magnet-ссылка, URL на .torrent или путь к файлу.",
-                is_error=True,
-            )
-
-    def _open_torrent_url(self, url: str, from_input: bool = False) -> None:
-        self._url_fetch_seq += 1
-        req_id = self._url_fetch_seq
-        self._url_fetch_from_input = from_input
-        if self._mode == "start":
-            self.btn_start_go.setEnabled(False)
-            self._set_start_input_feedback("Скачивание .torrent-файла…", is_error=False)
-        else:
-            self._set_buffer_text("Скачивание .torrent файла...")
-
-        def _fetch() -> None:
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "TorrentVideoP/1.0"})
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    raw = resp.read(10 * 1024 * 1024 + 1)
-                if len(raw) > 10 * 1024 * 1024:
-                    raise ValueError("Файл .torrent слишком большой (> 10 МБ)")
-                if extract_info_hash_from_torrent_bytes(raw) is None:
-                    raise ValueError("По ссылке получен не .torrent-файл (возможно, это обычная веб-страница)")
-                tmp_path = self._temp_subs_dir / f"remote_{int(time.time())}.torrent"
-                self._temp_subs_dir.mkdir(parents=True, exist_ok=True)
-                tmp_path.write_bytes(raw)
-                self.torrentUrlFetched.emit(req_id, tmp_path, "")
-            except Exception as exc:
-                self.torrentUrlFetched.emit(req_id, None, str(exc))
-
-        threading.Thread(target=_fetch, name="torrent_url_fetch", daemon=True).start()
-
-    def _on_torrent_url_fetched(self, req_id: int, tmp_path: object, err: str) -> None:
-        if req_id != self._url_fetch_seq:
-            return
-        self.btn_start_go.setEnabled(True)
-        if err:
-            self._set_buffer_text("")
-            if self._mode == "player" and not self._current_media_url:
-                self.go_home()
-            if self._mode == "start":
-                self._set_start_input_feedback(f"Не удалось загрузить .torrent: {err}", is_error=True)
-            else:
-                QMessageBox.warning(self, "Ошибка загрузки", err)
-            return
-        if isinstance(tmp_path, Path):
-            self._clear_start_input_feedback()
-            if self._url_fetch_from_input:
-                self.start_magnet_input.clear()
-            self.open_torrent_file(tmp_path)
-
-    def _on_start_magnet(self) -> None:
-        self.open_target(self.start_magnet_input.text(), from_input=True)
-
-    def _pick_torrent_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Открыть .torrent", self._get_last_open_dir(), "Торренты (*.torrent)"
-        )
-        if path:
-            self._remember_open_dir(path)
-            self.open_torrent_file(Path(path))
-
-    def _pick_local_video(self) -> None:
-        exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Открыть видео", self._get_last_open_dir(), f"Видео ({exts});;Все файлы (*)"
-        )
-        if path:
-            self._remember_open_dir(path)
-            self.open_local_video(Path(path))
-
-    def _open_download_dir(self) -> None:
-        dl_dir = self.backend.store.get_download_dir()
-        try:
-            dl_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        _reveal_in_explorer(dl_dir)
-
-    def _refresh_start_footer(self) -> None:
-        if not hasattr(self, "lbl_footer_dir") or not hasattr(self, "lbl_footer_free"):
-            return
-        dl_dir = self.backend.store.get_download_dir()
-        self.lbl_footer_dir.setText(f"Загрузки: {dl_dir}")
-        try:
-            usage = shutil.disk_usage(dl_dir if dl_dir.exists() else dl_dir.parent)
-            free_bytes = int(usage.free)
-            free_gb = free_bytes / (1024 ** 3)
-            self.lbl_footer_free.setText(f"Свободно: {format_bytes(free_bytes)}")
-            if free_gb < 5:
-                col = "#fb7185"
-            elif free_gb < 15:
-                col = "#fbbf24"
-            else:
-                col = "#cbd5e1"
-            self.lbl_footer_free.setStyleSheet(
-                f"font-size: 11px; font-weight: 600; color: {col}; border: none; background: transparent;"
-            )
-        except OSError:
-            self.lbl_footer_free.setText("")
-
-    def _cancel_pending_magnet_pick(self, stop_torrent: bool = True) -> None:
-        self._pending_magnet_pick = None
-        if hasattr(self, "magnet_wait_card"):
-            self.magnet_wait_card.hide()
-        if stop_torrent and self._source_kind == "torrent":
-            self._stop_active_session(save_progress=False)
-
-    def _finish_pending_magnet_pick(self, st: dict[str, Any]) -> None:
-        pending = self._pending_magnet_pick
-        self._pending_magnet_pick = None
-        if hasattr(self, "magnet_wait_card"):
-            self.magnet_wait_card.hide()
-        if not pending:
-            return
-        eps = st.get("episodes") or []
-        if not eps:
-            self._stop_active_session(save_progress=False)
-            self._show_open_error("В magnet-раздаче не найдено видеофайлов", inline=True)
-            return
-        chosen_ep_idx = 0
-        if len(eps) > 1:
-            dlg = EpisodePickerDialog(
-                title=str(st.get("name") or "Magnet-раздача"),
-                episodes=eps,
-                store=self.backend.store,
-                info_hash=st.get("info_hash"),
-                default_file_index=pending.get("default_fi"),
-                parent=self,
-            )
-            if dlg.exec() != QDialog.DialogCode.Accepted:
-                self._stop_active_session(save_progress=False)
-                return
-            sel_ep = dlg.selected_episode_index()
-            chosen_ep_idx = int(sel_ep) if sel_ep is not None else 0
-
-        self._force_start_from_zero = bool(pending.get("start_from_zero"))
-        ih = st.get("info_hash") or pending.get("info_hash")
-        if ih:
-            self._info_hash = ih
-            self.backend.store.update_progress(
-                ih,
-                st.get("name") or "Magnet-раздача",
-                magnet_or_source=pending["magnet"],
-                source_kind="magnet",
-            )
-        self.backend.call_sync(self.backend.torrent.select_episode, chosen_ep_idx)
-        self.ensure_mpv_started()
-        self._enter_player_mode()
-
-    def open_magnet(
-        self,
-        magnet: str,
-        preferred_file_index: int | None = None,
-        force_picker: bool = False,
-        start_from_zero: bool = False,
-    ) -> None:
-        self._save_progress()
-        self._cancel_next_ep()
-        self._audio_wish = None
-        self._sub_wish = None
-        self._reset_playback_state()
-        self._source_kind = "torrent"
-        try:
-            magnet_clean = magnet.strip()
-            ih_hint = extract_info_hash_from_magnet(magnet_clean)
-            saved_fi: int | None = None
-            if ih_hint:
-                saved = self.backend.store.get_progress(ih_hint)
-                if saved and saved.get("episode_file_index") is not None:
-                    saved_fi = int(saved["episode_file_index"])
-            if not force_picker and preferred_file_index is None and saved_fi is not None:
-                preferred_file_index = saved_fi
-
-            if preferred_file_index is not None and not force_picker:
-                self._force_start_from_zero = bool(start_from_zero)
-                self.ensure_mpv_started()
-                self._enter_player_mode()
-                self._set_buffer_text("Поиск пиров и метаданных...")
-                st = self.backend.call_async(
-                    self.backend.torrent.add_magnet(
-                        magnet_clean, preferred_file_index=preferred_file_index, auto_select=True
-                    )
-                )
-                self._info_hash = st.get("info_hash")
-                if self._info_hash:
-                    self.backend.store.update_progress(
-                        self._info_hash,
-                        st.get("name") or "Magnet-раздача",
-                        magnet_or_source=magnet_clean,
-                        source_kind="magnet",
-                    )
-                return
-
-            st = self.backend.call_async(
-                self.backend.torrent.add_magnet(magnet_clean, preferred_file_index=None, auto_select=False)
-            )
-            self._info_hash = st.get("info_hash")
-            self._pending_magnet_pick = {
-                "magnet": magnet_clean,
-                "info_hash": self._info_hash,
-                "force_picker": force_picker,
-                "start_from_zero": start_from_zero,
-                "default_fi": saved_fi,
-            }
-            if st.get("has_metadata"):
-                self._finish_pending_magnet_pick(st)
-                return
-            self.lbl_magnet_wait_title.setText(st.get("name") or "Получение метаданных magnet…")
-            self.lbl_magnet_wait_meta.setText(
-                f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
-            )
-            self.magnet_wait_card.show()
-        except Exception as exc:
-            self._pending_magnet_pick = None
-            self.magnet_wait_card.hide()
-            self._set_buffer_text("")
-            self._source_kind = ""
-            self.go_home()
-            self._show_open_error(str(exc), inline=True)
-
-    def open_torrent_file(
-        self,
-        path: Path,
-        preferred_file_index: int | None = None,
-        force_picker: bool = False,
-        start_from_zero: bool = False,
-    ) -> None:
-        try:
-            raw = path.read_bytes()
-            meta = inspect_torrent_files(raw)
-            ih_hint = (meta or {}).get("info_hash") or extract_info_hash_from_torrent_bytes(raw)
-            saved_fi: int | None = None
-            if ih_hint:
-                saved = self.backend.store.get_progress(ih_hint)
-                if saved and saved.get("episode_file_index") is not None:
-                    saved_fi = int(saved["episode_file_index"])
-            if preferred_file_index is None and not force_picker and saved_fi is not None:
-                preferred_file_index = saved_fi
-
-            if meta and len(meta.get("episodes") or []) > 1 and (force_picker or preferred_file_index is None):
-                dlg = EpisodePickerDialog(
-                    title=str(meta.get("name") or path.name),
-                    episodes=meta["episodes"],
-                    store=self.backend.store,
-                    info_hash=ih_hint,
-                    default_file_index=saved_fi,
-                    parent=self,
-                )
-                if dlg.exec() != QDialog.DialogCode.Accepted:
-                    return
-                preferred_file_index = dlg.selected_file_index()
-
-            self._force_start_from_zero = bool(start_from_zero)
-            self.ensure_mpv_started()
-            self._save_progress()
-            self._cancel_next_ep()
-            self._source_kind = "torrent"
-            self._audio_wish = None
-            self._sub_wish = None
-            self._reset_playback_state()
-            self._enter_player_mode()
-            self._set_buffer_text(f"Открытие {path.name}...")
-
-            saved_copy: Path | None = None
-            if ih_hint:
-                saved_copy = self.backend.store.save_torrent_copy(ih_hint, raw)
-            st = self.backend.call_async(
-                self.backend.torrent.add_torrent_bytes(
-                    raw,
-                    source_name=path.name,
-                    preferred_file_index=preferred_file_index,
-                )
-            )
-            self._info_hash = st.get("info_hash")
-            if self._info_hash:
-                if saved_copy is None:
-                    saved_copy = self.backend.store.save_torrent_copy(self._info_hash, raw)
-                orig_src: str | None = str(path.resolve())
-                if path.resolve().parent == self.backend.store.torrents_dir:
-                    orig_src = None
-                self.backend.store.update_progress(
-                    self._info_hash,
-                    st.get("name") or path.name,
-                    magnet_or_source=orig_src,
-                    source_kind="torrent_file",
-                    torrent_file_path=str(saved_copy),
-                )
-        except Exception as exc:
-            self._set_buffer_text("")
-            self._source_kind = ""
-            self.go_home()
-            self._show_open_error(str(exc), inline=True)
-
-    def open_local_video(self, path: Path, build_playlist: bool = True, start_from_zero: bool = False) -> None:
-        self.ensure_mpv_started()
-        self._save_progress()
-        self._cancel_next_ep()
-        if self._source_kind == "torrent" or self._pending_magnet_pick is not None:
-            self._pending_magnet_pick = None
-            if hasattr(self, "magnet_wait_card"):
-                self.magnet_wait_card.hide()
-            try:
-                self.backend.call_async(self.backend.torrent.stop_active_torrent(), timeout=8.0)
-            except Exception:
-                pass
-        self._source_kind = "local"
-        self._audio_wish = None
-        self._sub_wish = None
-        self._reset_playback_state()
-        self._enter_player_mode()
-        resolved = path.resolve()
-        self._local_path = resolved
-        self._source_key = local_history_key(resolved)
-        self._last_loaded_key = self._source_key
-        saved = self.backend.store.get_progress(self._source_key)
-        resume_sec = 0.0
-        if saved:
-            self._audio_wish = saved.get("audio_wish")
-            self._sub_wish = saved.get("sub_wish")
-            if not start_from_zero:
-                resume_sec = compute_resume_position(
-                    saved.get("position_sec"),
-                    saved.get("duration_sec"),
-                    bool(saved.get("completed", False)),
-                )
-        self.backend.store.update_progress(
-            info_hash=self._source_key,
-            name=resolved.name,
-            magnet_or_source=str(resolved),
-            source_kind="local",
-        )
-        # Автоплейлист соседних видеофайлов в локальной папке
-        if build_playlist:
-            siblings = self._scan_folder_videos(resolved.parent)
-            if len(siblings) >= 2:
-                self._episodes = []
-                for idx, fpath in enumerate(siblings):
-                    is_act = os.path.normcase(str(fpath)) == os.path.normcase(str(resolved))
-                    try:
-                        fsize = int(fpath.stat().st_size)
-                    except OSError:
-                        fsize = 0
-                    self._episodes.append(
-                        {
-                            "index": idx,
-                            "file_index": idx,
-                            "name": fpath.name,
-                            "rel_path": fpath.name,
-                            "path": str(fpath),
-                            "size": fsize,
-                            "progress": 1.0,
-                            "is_active": is_act,
-                            "is_prefetching": False,
-                        }
-                    )
-                    if is_act:
-                        self._active_episode_index = idx
-                        self._active_file_index = idx
-        self._osc_title = resolved.name
-        self._osc_ranges = [[0.0, 1.0]]
-        self._osc_speed_text = ""
-        self._osc_peers_text = ""
-        self._osc_prog_text = ""
-        self._is_buffering = False
-        self._set_buffer_text("")
-        self._pending_resume_sec = resume_sec if resume_sec > 0 else None
-        self._resume_fallback_tried = False
-        self._file_loaded_for_key = ""
-        self._audio_wish_applied_key = ""
-        self._sub_wish_applied_key = ""
-        self._sub_delay_sec = 0.0
-        self._current_media_url = str(resolved)
-        self.mpv.load_url(str(resolved), start_sec=resume_sec)
-        if resume_sec > 0:
-            self._show_resume_banner(resume_sec)
-        else:
-            self._hide_resume_banner()
-        self._push_osc_state(force=True)
 
     def _reset_playback_state(self) -> None:
         self._info_hash = None
@@ -1622,1047 +1076,42 @@ class MainWindow(QMainWindow):
                 self._save_progress()
         elif action == "toggle-subs":
             self._toggle_subtitles_smart()
+        elif action == "seek-hover" and len(args) >= 4:
+            if self._mode == "player" and self._current_media_url and self.mpv.duration > 0:
+                try:
+                    hover_t = float(args[2])
+                    ratio = float(args[3])
+                except ValueError:
+                    return
+                self._thumb_hover_ratio = ratio
+                self._thumb_hover_bucket = self._thumb_service.bucket_for(hover_t, self.mpv.duration)
+                is_local = self._source_kind == "local"
+                img_path = self._thumb_service.request_thumbnail(
+                    source_key=self._source_key,
+                    media_source=self._current_media_url,
+                    target_sec=hover_t,
+                    duration=self.mpv.duration,
+                    ranges=self._osc_ranges,
+                    is_local=is_local,
+                )
+                if img_path:
+                    self._show_thumb_popup(img_path, hover_t, ratio)
+                else:
+                    self._thumb_popup.hide()
+        elif action == "seek-hover-end":
+            self._hide_thumb_popup()
+        elif action == "start-window-drag":
+            if self._mode == "player" and not self.isFullScreen() and not self.isMaximized():
+                self.video_surface._left_down = False
+                wh = self.windowHandle()
+                if wh is not None:
+                    wh.startSystemMove()
         elif action == "osc-visible" and len(args) >= 3:
             if str(args[2]) == "0" and self._mode == "player":
+                self._hide_thumb_popup()
                 self.video_surface.setCursor(Qt.CursorShape.BlankCursor)
             else:
                 self.video_surface.unsetCursor()
-
-    def _cached_path_size_bytes(self, path: Path, ttl_sec: float = 15.0) -> int:
-        norm = os.path.normcase(str(path))
-        now = time.monotonic()
-        cached = self._disk_size_cache.get(norm)
-        if cached is not None and (now - cached[0]) < ttl_sec:
-            return cached[1]
-        sz = _path_size_bytes(path)
-        self._disk_size_cache[norm] = (now, sz)
-        return sz
-
-    def _on_history_filter_chip(self, filter_kind: str, checked: bool) -> None:
-        if checked and self._history_filter_kind != filter_kind:
-            self._history_filter_kind = filter_kind
-            self._refresh_history()
-
-    def _on_history_filter_changed(self, text: str) -> None:
-        self._history_search_query = (text or "").strip().lower()
-        self._refresh_history()
-
-    def _refresh_history(self) -> None:
-        self.history_list.clear()
-        raw_entries: list[dict[str, Any]] = []
-        local_groups: dict[str, list[dict[str, Any]]] = {}
-        for item in self.backend.store.get_history():
-            kind = str(item.get("source_kind") or "")
-            src = str(item.get("magnet_or_source") or "")
-            ih = str(item.get("info_hash") or "")
-            resolved_torrent: Path | None = None
-            if not kind:
-                if ih.lower().startswith("local:"):
-                    kind = "local"
-                elif src.lower().startswith("magnet:"):
-                    kind = "magnet"
-                elif item.get("torrent_file_path") or src.lower().endswith(".torrent"):
-                    kind = "torrent_file"
-
-            if kind == "magnet":
-                if not src:
-                    continue
-            elif kind == "torrent_file":
-                resolved_torrent = self.backend.store.resolve_torrent_copy(item)
-                if resolved_torrent is None:
-                    continue
-            elif kind == "local":
-                if not src or not Path(src).is_file():
-                    continue
-            else:
-                continue
-
-            raw_title = str(item.get("name") or ih)
-            display_title = raw_title
-            if kind == "local" and Path(raw_title).suffix.lower() in VIDEO_EXTS:
-                display_title = Path(raw_title).stem
-
-            ep_name = str(item["episode_name"]) if item.get("episode_name") and kind != "local" else ""
-            pos_val = item.get("position_sec")
-            dur_val = item.get("duration_sec")
-            is_done = bool(item.get("completed") or is_position_completed(pos_val, dur_val))
-            has_resume = bool((not is_done) and pos_val and float(pos_val) >= 5.0)
-            progress_pct = 0
-            if is_done:
-                pos_txt = ""
-            elif has_resume:
-                p_f = float(pos_val)
-                if dur_val and float(dur_val) > 0:
-                    d_f = float(dur_val)
-                    pos_txt = f"{format_time(p_f)} / {format_time(d_f)}"
-                    progress_pct = int(round(max(0.0, min(1.0, p_f / d_f)) * 100))
-                else:
-                    pos_txt = format_time(p_f)
-            else:
-                pos_txt = "Начало"
-
-            disk_size_bytes = 0
-            managed_p_str = item.get("managed_path")
-            if kind in ("magnet", "torrent_file") and managed_p_str:
-                mp = Path(str(managed_p_str))
-                if mp.exists():
-                    disk_size_bytes = self._cached_path_size_bytes(mp)
-
-            sub_parts = [p for p in (ep_name, pos_txt) if p]
-            if disk_size_bytes > 0:
-                sub_parts.append(format_bytes(disk_size_bytes))
-            subtitle = "  •  ".join(sub_parts)
-            ent = {
-                "item": item,
-                "kind": kind,
-                "raw_title": raw_title,
-                "display_title": display_title,
-                "pos_txt": pos_txt,
-                "subtitle": subtitle,
-                "is_done": is_done,
-                "has_resume": has_resume,
-                "progress_pct": progress_pct,
-                "resolved_torrent": resolved_torrent,
-                "disk_size_bytes": disk_size_bytes,
-                "grouped_local_keys": None,
-                "grouped_local_folder": "",
-            }
-            if kind == "local":
-                folder_key = os.path.normcase(str(Path(src).parent.resolve()))
-                local_groups.setdefault(folder_key, []).append(ent)
-            else:
-                raw_entries.append(ent)
-
-        # Группировка локальных сериалов: >= 2 файла из одной папки -> одна карточка
-        entries: list[dict[str, Any]] = list(raw_entries)
-        for group_items in local_groups.values():
-            if len(group_items) == 1:
-                entries.append(group_items[0])
-                continue
-            group_items.sort(key=lambda e: float(e["item"].get("updated_at") or 0), reverse=True)
-            latest = dict(group_items[0])
-            folder_path = Path(str(latest["item"]["magnet_or_source"])).parent.resolve()
-            ep_stem = latest["display_title"]
-            latest["display_title"] = folder_path.name or ep_stem
-            latest["raw_title"] = str(folder_path)
-            sub_parts = [ep_stem]
-            if latest["pos_txt"]:
-                sub_parts.append(latest["pos_txt"])
-            sub_parts.append(f"{len(group_items)} сер.")
-            latest["subtitle"] = "  •  ".join(sub_parts)
-            latest["grouped_local_keys"] = [str(e["item"].get("info_hash") or "") for e in group_items if e["item"].get("info_hash")]
-            latest["grouped_local_folder"] = str(folder_path)
-            entries.append(latest)
-
-        # Незавершённые записи показываем выше просмотренных
-        entries.sort(key=lambda e: (1 if e["is_done"] else 0, -float(e["item"].get("updated_at") or 0)))
-
-        total_count = len(entries)
-        filter_kind = self._history_filter_kind
-        query = self._history_search_query
-        filter_active = (filter_kind != "all") or bool(query)
-
-        filtered: list[dict[str, Any]] = []
-        for ent in entries:
-            if filter_kind == "torrents" and ent["kind"] not in ("magnet", "torrent_file"):
-                continue
-            if filter_kind == "local" and ent["kind"] != "local":
-                continue
-            if filter_kind == "unfinished" and ent["is_done"]:
-                continue
-            if query:
-                hay = f"{ent['display_title']} {ent['raw_title']} {ent['subtitle']}".lower()
-                if query not in hay:
-                    continue
-            filtered.append(ent)
-
-        for ent in filtered:
-            item = ent["item"]
-            kind = ent["kind"]
-            display_title = ent["display_title"]
-            subtitle = ent["subtitle"]
-            is_done = ent["is_done"]
-            progress_pct = ent["progress_pct"]
-            plain_label = f"{display_title} — {subtitle}" if subtitle else display_title
-
-            li = QListWidgetItem(plain_label)
-            li.setSizeHint(QSize(0, 68 if (not is_done and progress_pct > 0) else 62))
-            payload = dict(item)
-            payload["_resolved_kind"] = kind
-            payload["_is_done"] = is_done
-            payload["_has_resume"] = ent["has_resume"]
-            payload["_disk_size_bytes"] = ent["disk_size_bytes"]
-            if ent["grouped_local_keys"]:
-                payload["_grouped_local_keys"] = ent["grouped_local_keys"]
-                payload["_grouped_local_folder"] = ent["grouped_local_folder"]
-            if ent["resolved_torrent"] is not None:
-                payload["_resolved_torrent_path"] = str(ent["resolved_torrent"])
-            li.setData(Qt.ItemDataRole.UserRole, payload)
-            self.history_list.addItem(li)
-
-            card = HistoryItemWidget(
-                kind=kind,
-                title=display_title,
-                subtitle=subtitle,
-                progress_pct=progress_pct,
-                is_completed=is_done,
-                tooltip_title=ent["raw_title"],
-                on_select=lambda _li=li: self.history_list.setCurrentItem(_li),
-                on_open=lambda _li=li: self._on_history_clicked(_li),
-                on_menu=lambda gpos, _li=li: self._open_history_menu(_li, gpos),
-            )
-            self.history_list.setItemWidget(li, card)
-
-        if hasattr(self, "history_section"):
-            self.history_section.setVisible(total_count > 0)
-        if hasattr(self, "history_empty_card"):
-            self.history_empty_card.setVisible(total_count == 0)
-        if hasattr(self, "history_filter_bar"):
-            self.history_filter_bar.setVisible(total_count >= 5 or filter_active)
-        no_matches = (total_count > 0) and (len(filtered) == 0)
-        if hasattr(self, "history_no_matches_lbl"):
-            self.history_no_matches_lbl.setVisible(no_matches)
-        if hasattr(self, "history_list"):
-            self.history_list.setVisible(not no_matches)
-        if hasattr(self, "history_count_lbl"):
-            if filter_active and len(filtered) != total_count:
-                self.history_count_lbl.setText(f"{len(filtered)} / {total_count}")
-            else:
-                self.history_count_lbl.setText(str(total_count))
-
-    def _on_history_clicked(
-        self,
-        item: QListWidgetItem,
-        force_picker: bool = False,
-        start_from_zero: bool = False,
-    ) -> None:
-        data = item.data(Qt.ItemDataRole.UserRole)
-        if not data:
-            return
-        kind = data.get("_resolved_kind")
-        ep_fi = data.get("episode_file_index")
-        pref_fi = None if force_picker else (int(ep_fi) if ep_fi is not None else None)
-        if kind == "magnet" and data.get("magnet_or_source"):
-            self.open_magnet(
-                data["magnet_or_source"],
-                pref_fi,
-                force_picker=force_picker,
-                start_from_zero=start_from_zero,
-            )
-        elif kind == "torrent_file":
-            tpath = data.get("_resolved_torrent_path")
-            if tpath and Path(tpath).is_file():
-                self.open_torrent_file(
-                    Path(tpath),
-                    preferred_file_index=pref_fi,
-                    force_picker=force_picker,
-                    start_from_zero=start_from_zero,
-                )
-            else:
-                QMessageBox.warning(self, "Файл не найден", "Сохранённый .torrent-файл не найден.")
-        elif kind == "local" and data.get("magnet_or_source"):
-            lpath = Path(data["magnet_or_source"])
-            if lpath.is_file():
-                self.open_local_video(lpath, start_from_zero=start_from_zero)
-            else:
-                QMessageBox.warning(self, "Файл не найден", f"Видеофайл не найден:\n{lpath}")
-
-    def _clear_history_item_files_only(self, data: dict[str, Any]) -> None:
-        ih = str(data.get("info_hash") or "")
-        managed_p_str = data.get("managed_path") or (self.backend.store.get_progress(ih) or {}).get("managed_path")
-        if not ih or not managed_p_str:
-            return
-        managed_p = Path(str(managed_p_str))
-        sz = self._cached_path_size_bytes(managed_p, ttl_sec=0.0)
-        title = str(data.get("name") or ih)
-        size_note = f" ({format_bytes(sz)})" if sz > 0 else ""
-        ans = QMessageBox.question(
-            self,
-            "Очистка файлов раздачи",
-            f"Удалить файлы «{title}» с диска{size_note}, сохранив историю и прогресс просмотра?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-        is_active = bool(self._source_kind == "torrent" and self._info_hash and self._info_hash.lower() == ih.lower())
-        if is_active:
-            self._stop_active_session(save_progress=True)
-        allowed = [
-            self.backend.store.get_download_dir().resolve(),
-            self.backend.store.default_download_dir.resolve(),
-        ]
-        delete_managed_path(managed_p, allowed)
-        self.backend.store.clear_managed_path(ih)
-        self._disk_size_cache.pop(os.path.normcase(str(managed_p)), None)
-        self._refresh_history()
-        self._refresh_active_session_banner()
-        self._refresh_start_footer()
-
-    def _pick_local_series_episode(self, folder_str: str) -> None:
-        folder = Path(folder_str)
-        if not folder.is_dir():
-            return
-        siblings = self._scan_folder_videos(folder)
-        if not siblings:
-            return
-        episodes_meta = [
-            {
-                "index": idx,
-                "file_index": idx,
-                "name": fp.name,
-                "rel_path": fp.name,
-                "path": str(fp),
-                "size": int(fp.stat().st_size) if fp.is_file() else 0,
-            }
-            for idx, fp in enumerate(siblings)
-        ]
-        dlg = EpisodePickerDialog(
-            title=folder.name,
-            episodes=episodes_meta,
-            store=None,
-            info_hash=None,
-            parent=self,
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            ep_idx = dlg.selected_episode_index()
-            if ep_idx is not None and 0 <= ep_idx < len(siblings):
-                self.open_local_video(siblings[ep_idx])
-
-    def _remove_history_item(self, data: dict[str, Any], delete_files: bool = False) -> None:
-        ih = str(data.get("info_hash") or "")
-        if not ih:
-            return
-        grouped_keys = [str(k) for k in (data.get("_grouped_local_keys") or []) if k]
-        keys_to_remove = grouped_keys if grouped_keys else [ih]
-        is_active = bool(
-            (self._source_kind == "torrent" and self._info_hash and self._info_hash.lower() == ih.lower())
-            or (self._source_kind == "local" and self._source_key and self._source_key.lower() in {k.lower() for k in keys_to_remove})
-        )
-        if delete_files:
-            managed_p_str = data.get("managed_path") or (self.backend.store.get_progress(ih) or {}).get("managed_path")
-            sz = _path_size_bytes(Path(managed_p_str)) if managed_p_str else 0
-            title = str(data.get("name") or ih)
-            size_note = f" ({format_bytes(sz)})" if sz > 0 else ""
-            ans = QMessageBox.question(
-                self,
-                "Удаление файлов",
-                f"Удалить «{title}» из истории и стереть загруженные файлы с диска{size_note}?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-        if is_active:
-            self._stop_active_session(save_progress=False)
-        removed = None
-        for rem_key in keys_to_remove:
-            r = self.backend.store.remove_history_entry(rem_key)
-            if r is not None:
-                removed = r
-        removed = removed or data
-        if delete_files:
-            managed_p = removed.get("managed_path")
-            if managed_p:
-                allowed = [
-                    self.backend.store.get_download_dir().resolve(),
-                    self.backend.store.default_download_dir.resolve(),
-                ]
-                delete_managed_path(Path(managed_p), allowed)
-                self._disk_size_cache.pop(os.path.normcase(str(managed_p)), None)
-        self._refresh_history()
-        self._refresh_active_session_banner()
-        self._refresh_start_footer()
-
-    def _open_history_menu(self, item: QListWidgetItem, global_pos: QPoint) -> None:
-        data = item.data(Qt.ItemDataRole.UserRole) or {}
-        ih = str(data.get("info_hash") or "")
-        kind = data.get("_resolved_kind")
-        is_done = bool(data.get("_is_done"))
-        has_resume = bool(data.get("_has_resume"))
-        disk_sz = int(data.get("_disk_size_bytes") or 0)
-        grouped_folder = str(data.get("_grouped_local_folder") or "")
-        menu = QMenu(self)
-        menu.setStyleSheet(MENU_QSS)
-        act_open = menu.addAction("Продолжить" if has_resume else "Открыть")
-        act_restart = menu.addAction("Смотреть сначала") if (has_resume or is_done) else None
-        act_pick_ep = menu.addAction("Выбрать серию…") if (kind in ("magnet", "torrent_file") or bool(grouped_folder)) else None
-        act_reveal = menu.addAction("Показать в Проводнике")
-        menu.addSeparator()
-        act_clear_files = (
-            menu.addAction("Очистить файлы с диска (сохранить историю)")
-            if (kind in ("magnet", "torrent_file") and disk_sz > 0 and data.get("managed_path"))
-            else None
-        )
-        act_remove = menu.addAction("Удалить из истории")
-        act_remove_files = menu.addAction("Удалить из истории и с диска") if kind in ("magnet", "torrent_file") else None
-
-        chosen = menu.exec(global_pos)
-        if chosen is act_open:
-            self._on_history_clicked(item)
-        elif act_restart is not None and chosen is act_restart:
-            self._on_history_clicked(item, start_from_zero=True)
-        elif act_pick_ep is not None and chosen is act_pick_ep:
-            if grouped_folder:
-                self._pick_local_series_episode(grouped_folder)
-            else:
-                self._on_history_clicked(item, force_picker=True)
-        elif chosen is act_reveal:
-            target_p = None
-            if kind == "local" and data.get("magnet_or_source"):
-                target_p = Path(data["magnet_or_source"])
-            elif data.get("managed_path"):
-                target_p = Path(data["managed_path"])
-            elif data.get("_resolved_torrent_path"):
-                target_p = Path(data["_resolved_torrent_path"])
-            if target_p and target_p.exists():
-                _reveal_in_explorer(target_p)
-        elif act_clear_files is not None and chosen is act_clear_files and ih:
-            self._clear_history_item_files_only(data)
-        elif chosen is act_remove and ih:
-            self._remove_history_item(data, delete_files=False)
-        elif act_remove_files is not None and chosen is act_remove_files and ih:
-            self._remove_history_item(data, delete_files=True)
-
-    def _on_history_context_menu(self, pos: QPoint) -> None:
-        item = self.history_list.itemAt(pos)
-        if item is None:
-            return
-        self._open_history_menu(item, self.history_list.mapToGlobal(pos))
-
-    # --- Опрос торрента ---
-
-    def _poll_torrent_status(self) -> None:
-        if self._mode == "start":
-            if self._pending_magnet_pick is not None:
-                st = self.backend.call_sync(self.backend.torrent.get_status)
-                if st.get("state") == "error" or st.get("error"):
-                    err_msg = st.get("error") or "Не удалось получить метаданные"
-                    self._cancel_pending_magnet_pick(stop_torrent=True)
-                    self._show_open_error(str(err_msg), inline=True)
-                elif st.get("has_metadata"):
-                    self._finish_pending_magnet_pick(st)
-                else:
-                    self.lbl_magnet_wait_meta.setText(
-                        f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
-                    )
-                return
-            self._refresh_active_session_banner()
-            return
-        if self._mode != "player" or self._source_kind != "torrent":
-            return
-        st = self.backend.call_sync(self.backend.torrent.get_status)
-        if st.get("state") == "idle":
-            return
-
-        self._osc_speed_text = f"↓ {format_bytes(st.get('download_rate', 0))}/с"
-        self._osc_peers_text = f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
-        self._osc_prog_text = f"{int(round((st.get('file_progress') or 0) * 100))}%"
-
-        if self._is_buffering:
-            self._set_buffer_text(
-                f"Буферизация видео...  {self._osc_speed_text}  •  {self._osc_peers_text}"
-            )
-
-        if not st.get("has_metadata"):
-            self._set_buffer_text(
-                f"Поиск пиров и метаданных...  (Пиры: {st.get('num_peers', 0)}, Сиды: {st.get('num_seeds', 0)})"
-            )
-            return
-
-        self._episodes = st.get("episodes") or []
-        ep_idx = st.get("active_episode_index")
-        ranges = st.get("downloaded_ranges") or []
-        if st.get("active_file_index") is not None and self.mpv.duration > 0:
-            ranges = self.backend.call_sync(
-                self.backend.torrent.ranges_to_time,
-                int(st["active_file_index"]),
-                ranges,
-                self.mpv.duration,
-            )
-        self._osc_ranges = ranges
-
-        ih = st.get("info_hash")
-        f_idx = st.get("active_file_index")
-        if not ih or f_idx is None:
-            self._push_osc_state()
-            return
-
-        ep_name = ""
-        for ep in self._episodes:
-            if ep["file_index"] == f_idx:
-                ep_name = ep["name"]
-                break
-        self._osc_title = f"{st.get('name', '')}  •  {ep_name}" if ep_name else st.get("name", "")
-
-        load_key = f"{ih}:{f_idx}"
-        if load_key != self._last_loaded_key:
-            self._info_hash = ih
-            self._active_episode_index = ep_idx
-            self._active_file_index = f_idx
-            self._last_loaded_key = load_key
-            self._source_key = load_key
-            self._file_loaded_for_key = ""
-            self._audio_wish_applied_key = ""
-            self._sub_wish_applied_key = ""
-            self._skip_dismissed_idx = -1
-            self._osc_skip_idx = -1
-
-            saved = self.backend.store.get_progress(ih)
-            if saved:
-                if self._audio_wish is None and saved.get("audio_wish"):
-                    self._audio_wish = saved.get("audio_wish")
-                if self._sub_wish is None and saved.get("sub_wish"):
-                    self._sub_wish = saved.get("sub_wish")
-
-            saved_ep = self.backend.store.get_episode_progress(ih, int(f_idx))
-            resume_sec = 0.0
-            if self._force_start_from_zero:
-                self._force_start_from_zero = False
-            elif saved_ep:
-                resume_sec = compute_resume_position(
-                    saved_ep.get("position_sec"),
-                    saved_ep.get("duration_sec"),
-                    bool(saved_ep.get("completed", False)),
-                )
-
-            if resume_sec > 0 and saved_ep and saved_ep.get("duration_sec"):
-                saved_dur = float(saved_ep["duration_sec"])
-                if saved_dur > 0:
-                    ratio = min(0.995, resume_sec / saved_dur)
-                    self.backend.call_sync(self.backend.torrent.seek_to_ratio, int(f_idx), ratio)
-                    self.backend.call_sync(self.backend.torrent.set_pending_seek_time, int(f_idx), resume_sec)
-
-            self._pending_resume_sec = resume_sec if resume_sec > 0 else None
-            self._resume_fallback_tried = False
-            self._episode_completed = False
-
-            url = self.backend.raw_stream_url(ih, int(f_idx), ep_name)
-            if resume_sec > 0:
-                self._set_buffer_text(
-                    f"Возобновление с {format_time(resume_sec)}...  ↓ {format_bytes(st.get('download_rate', 0))}/с"
-                )
-            else:
-                self._set_buffer_text(
-                    f"Буферизация начала серии...  ↓ {format_bytes(st.get('download_rate', 0))}/с"
-                )
-            self._file_loaded_for_key = ""
-            self._audio_wish_applied_key = ""
-            self._sub_wish_applied_key = ""
-            self._current_media_url = url
-            self.mpv.load_url(url, start_sec=resume_sec)
-
-            if resume_sec > 0:
-                self._show_resume_banner(resume_sec)
-            else:
-                self._hide_resume_banner()
-
-            self._schedule_torrent_subtitles(ih, int(f_idx))
-        else:
-            self._push_osc_state()
-
-    def _cleanup_old_temp_subs(self) -> None:
-        if not self._temp_subs_dir.is_dir():
-            return
-        cutoff = time.time() - 24 * 3600
-        try:
-            for entry in self._temp_subs_dir.iterdir():
-                if entry.is_file() and entry.stat().st_mtime < cutoff:
-                    entry.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    def _on_subtitle_downloaded(self, expected_key: str, file_path: str, title: str) -> None:
-        if expected_key != self._source_key:
-            return
-        if isinstance(self._sub_wish, dict) and self._sub_wish_applied_key == expected_key:
-            self._sub_wish_applied_key = ""
-        self.mpv.add_subtitle(file_path, title=title, select=False)
-
-    def _schedule_torrent_subtitles(self, info_hash: str, file_index: int) -> None:
-        ep = self.backend.call_sync(self.backend.torrent.get_active_episode)
-        if not ep or int(ep["file_index"]) != file_index:
-            return
-        expected_key = f"{info_hash}:{file_index}"
-        subs = list(ep.get("subtitles") or [])
-        for sub in subs:
-            sub_fi = int(sub["file_index"])
-            key = (info_hash, sub_fi)
-            if key in self._attached_torrent_subs:
-                continue
-            self._attached_torrent_subs.add(key)
-
-            def _fetch_sub(fi: int = sub_fi, name: str = sub["name"], exp_key: str = expected_key) -> None:
-                try:
-                    out = self.backend.call_async(
-                        self.backend.torrent.materialize_subtitle_utf8(fi, self._temp_subs_dir),
-                        timeout=60.0,
-                    )
-                    self.subtitleDownloaded.emit(exp_key, str(out), name)
-                except Exception as exc:
-                    logger.debug("Не удалось подключить субтитры %s: %s", name, exc)
-
-            threading.Thread(target=_fetch_sub, daemon=True).start()
-
-    # --- Сигналы mpv ---
-
-    def _on_file_loaded(self) -> None:
-        self._file_loaded_for_key = self._source_key
-        self._set_buffer_text("")
-        self.mpv.send_osc_command("show")
-        self._apply_track_wishes()
-        if self._source_kind == "torrent" and self._active_file_index is not None:
-            fi = int(self._active_file_index)
-
-            def _build_index() -> None:
-                try:
-                    self.backend.call_async(self.backend.torrent.ensure_time_index(fi), timeout=120.0)
-                except Exception as exc:
-                    logger.debug("Индекс Cues не построен: %s", exc)
-
-            threading.Thread(target=_build_index, daemon=True).start()
-
-    def _prioritize_time(self, target_sec: float, duration: float | None = None) -> None:
-        if self._source_kind != "torrent" or self._active_file_index is None:
-            return
-        fi = int(self._active_file_index)
-        if target_sec <= 0.5:
-            self.backend.call_sync(self.backend.torrent.seek_to_ratio, fi, 0.0)
-            return
-        if self.backend.call_sync(self.backend.torrent.seek_to_time, fi, target_sec):
-            return
-        dur = duration if duration and duration > 0 else self.mpv.duration
-        if dur and dur > 0:
-            self.backend.call_sync(self.backend.torrent.seek_to_ratio, fi, min(0.995, target_sec / dur))
-
-    def _on_position(self, pos: float) -> None:
-        if self._pending_resume_sec is not None:
-            target = self._pending_resume_sec
-            if self.mpv.duration > 0 and is_position_completed(target, self.mpv.duration):
-                self._pending_resume_sec = None
-                self._hide_resume_banner()
-                self.mpv.seek(0.0, preview=False)
-            elif pos >= max(0.0, target - 3.0):
-                self._pending_resume_sec = None
-            elif not self._resume_fallback_tried and self.mpv.duration > 0 and pos > 0.0:
-                self._resume_fallback_tried = True
-                self._prioritize_time(target)
-                self.mpv.seek(target, preview=False)
-        elif self.mpv.duration > 0:
-            self._episode_completed = is_position_completed(pos, self.mpv.duration)
-        self._update_active_chapter_and_skip(pos)
-
-    def _on_duration(self, dur: float) -> None:
-        aniskip_on = bool(self.backend.store.get_settings().get("aniskip_enabled", False))
-        if (
-            aniskip_on
-            and dur > 60
-            and not self._chapters
-            and self._source_key
-            and self._source_key not in self._aniskip_queried_for
-        ):
-            self._aniskip_queried_for.add(self._source_key)
-            fname = self._osc_title.split("•")[-1].strip() or (self._local_path.name if self._local_path else "")
-            skey = self._source_key
-
-            def _worker() -> None:
-                found = lookup_external_skip_segments(fname, dur)
-                if found:
-                    self.externalSkipReady.emit(skey, found)
-
-            threading.Thread(target=_worker, daemon=True).start()
-
-    def _apply_external_skip_segments(self, source_key: str, chapters: list[dict[str, Any]]) -> None:
-        if source_key == self._source_key and not self._chapters and chapters:
-            self._chapters = chapters
-            self._push_osc_state()
-
-    def _show_osd(self, text: str) -> None:
-        if self._mode != "player":
-            return
-        self.mpv.show_osd_text(text)
-
-    def _on_pause_changed(self, paused: bool) -> None:
-        _set_prevent_sleep(self._mode == "player" and not paused)
-
-    def _on_buffering(self, buffering: bool) -> None:
-        self._is_buffering = bool(buffering)
-        if buffering:
-            if self._source_kind == "torrent" and self._osc_speed_text:
-                self._set_buffer_text(
-                    f"Буферизация видео...  {self._osc_speed_text}  •  {self._osc_peers_text}"
-                )
-            else:
-                self._set_buffer_text("Буферизация видео...")
-        else:
-            self._set_buffer_text("")
-
-    def _on_hwdec_changed(self, hwdec: str) -> None:
-        self._osc_hw_text = f"HW: {hwdec}" if (hwdec and hwdec != "no") else ""
-        self._push_osc_state()
-
-    def _on_volume_changed(self, vol: float, muted: bool) -> None:
-        self._saved_volume = float(vol)
-        self._saved_muted = bool(muted)
-        state_pair = (int(round(vol)), bool(muted))
-        if self._last_saved_vol_state != state_pair:
-            self._last_saved_vol_state = state_pair
-            self._vol_save_timer.start()
-
-    def _flush_volume_settings(self) -> None:
-        self.backend.store.update_settings(volume=self._saved_volume, muted=self._saved_muted)
-
-    def _apply_track_wishes(self) -> None:
-        if not self._source_key or self._file_loaded_for_key != self._source_key:
-            return
-        settings = self.backend.store.get_settings()
-        if self._audio_wish_applied_key != self._source_key and self._audio_tracks:
-            self._audio_wish_applied_key = self._source_key
-            if self._audio_wish:
-                best_a = match_track(self._audio_tracks, self._audio_wish)
-                if best_a and not best_a.get("selected"):
-                    self.mpv.set_audio(best_a["id"])
-            else:
-                pref_a = [c.strip() for c in re.split(r"[,;\s]+", str(settings.get("preferred_audio_langs") or "")) if c.strip()]
-                for code in pref_a:
-                    cand_a = match_track(self._audio_tracks, {"lang": code})
-                    if cand_a is not None:
-                        if not cand_a.get("selected"):
-                            self.mpv.set_audio(cand_a["id"])
-                        break
-        if self._sub_wish_applied_key != self._source_key:
-            if self._sub_wish == "no":
-                self._sub_wish_applied_key = self._source_key
-                self.mpv.set_subtitle("no")
-            elif isinstance(self._sub_wish, dict) and self._sub_tracks:
-                best_s = match_track(self._sub_tracks, self._sub_wish)
-                if best_s:
-                    self._sub_wish_applied_key = self._source_key
-                    if not best_s.get("selected"):
-                        self.mpv.set_subtitle(best_s["id"])
-            elif self._sub_wish is None and self._sub_tracks:
-                pref_s = [c.strip() for c in re.split(r"[,;\s]+", str(settings.get("preferred_sub_langs") or "")) if c.strip()]
-                if pref_s:
-                    self._sub_wish_applied_key = self._source_key
-                    for code in pref_s:
-                        cand_s = match_track(self._sub_tracks, {"lang": code, "forced": False})
-                        if cand_s is None:
-                            cand_s = match_track(self._sub_tracks, {"lang": code})
-                        if cand_s is not None:
-                            if not cand_s.get("selected"):
-                                self.mpv.set_subtitle(cand_s["id"])
-                            break
-
-    def _on_tracks_changed(self, audio: list[dict[str, Any]], subs: list[dict[str, Any]]) -> None:
-        self._audio_tracks = audio
-        self._sub_tracks = subs
-        self._apply_track_wishes()
-        self._push_osc_state()
-
-    def _on_chapters_changed(self, chapters: list[dict[str, Any]]) -> None:
-        self._chapters = chapters
-        self._push_osc_state()
-
-    def _on_eof(self) -> None:
-        self._pending_resume_sec = None
-        self._episode_completed = True
-        self._save_progress(force_completed=True)
-        if self._active_episode_index is not None and self._active_episode_index + 1 < len(self._episodes):
-            self._start_next_ep_countdown()
-
-    def _on_mpv_error(self, msg: str) -> None:
-        self._set_buffer_text(f"Ошибка: {msg}")
-
-    # --- Главы, пропуск заставки, UndoSeek ---
-
-    def _chapter_at(self, pos: float) -> tuple[int, dict[str, Any] | None]:
-        for i, ch in enumerate(self._chapters):
-            if ch["start"] <= pos < ch["end"]:
-                return i, ch
-        if self._chapters and pos >= self._chapters[-1]["start"]:
-            return len(self._chapters) - 1, self._chapters[-1]
-        return -1, None
-
-    def _update_active_chapter_and_skip(self, pos: float) -> None:
-        idx, ch = self._chapter_at(pos)
-        if (
-            ch
-            and ch.get("skip_type")
-            and idx != self._skip_dismissed_idx
-            and ch["start"] <= pos < max(ch["start"], ch["end"] - 0.5)
-            and not self._osc_next_ep_text
-        ):
-            new_label = (ch.get("skip_label") or "Пропустить").replace("→", "").strip()
-            new_to = float(ch["end"])
-            new_idx = idx
-        else:
-            new_label = ""
-            new_to = 0.0
-            new_idx = -1
-        self._osc_skip_idx = new_idx
-        if new_label != self._osc_skip_label or abs(new_to - self._osc_skip_to) > 0.01:
-            self._osc_skip_label = new_label
-            self._osc_skip_to = new_to
-            self._push_osc_state()
-
-    def _on_skip_clicked(self) -> None:
-        skip_to = float(self._osc_skip_to or 0.0)
-        self._skip_dismissed_idx = int(self._osc_skip_idx)
-        self._osc_skip_label = ""
-        self._osc_skip_to = 0.0
-        self._osc_skip_idx = -1
-        self._push_osc_state()
-        if skip_to > 0:
-            self.seek_absolute(skip_to, record_undo=True)
-
-    def _on_restart_clicked(self) -> None:
-        self._hide_resume_banner()
-        self._pending_resume_sec = None
-        self._episode_completed = False
-        self._save_progress(override_position=0.0, force_completed=False)
-        if self._file_loaded_for_key != self._source_key and self._current_media_url:
-            if self._source_kind == "torrent":
-                self._prioritize_time(0.0)
-            self._file_loaded_for_key = ""
-            self._audio_wish_applied_key = ""
-            self._sub_wish_applied_key = ""
-            self.mpv.load_url(self._current_media_url, start_sec=0.0)
-            return
-        self.seek_absolute(0.0, record_undo=True)
-
-    def seek_absolute(self, target_sec: float, record_undo: bool = True) -> None:
-        self._pending_resume_sec = None
-        if self.mpv.duration > 0:
-            self._episode_completed = is_position_completed(target_sec, self.mpv.duration)
-        if record_undo and self._source_key:
-            self.undo_stack.push(self._source_key, self.mpv.position)
-        if self._info_hash:
-            self._prioritize_time(target_sec)
-        self.mpv.seek(target_sec, preview=False)
-
-    def seek_relative(self, delta_sec: float) -> None:
-        self.seek_absolute(self.mpv.position + delta_sec, record_undo=True)
-        sign = "+" if delta_sec > 0 else ""
-        self._show_osd(f"{sign}{int(round(delta_sec))} с")
-
-    def undo_seek(self) -> None:
-        prev = self.undo_stack.pop(self._source_key)
-        if prev is not None:
-            self.seek_absolute(prev, record_undo=False)
-            self._show_osd(f"Отмена перемотки  •  {format_time(prev)}")
-
-    def jump_chapter(self, delta: int) -> None:
-        if not self._chapters:
-            return
-        idx, ch = self._chapter_at(self.mpv.position)
-        if idx < 0:
-            idx = 0
-        if delta < 0 and ch and (self.mpv.position - ch["start"]) > 3.0:
-            self.seek_absolute(ch["start"], record_undo=True)
-            return
-        target = max(0, min(len(self._chapters) - 1, idx + delta))
-        self.seek_absolute(self._chapters[target]["start"], record_undo=True)
-
-    def nudge_volume(self, delta: int) -> None:
-        new_vol = max(0.0, min(130.0, self.mpv.volume + delta))
-        self.mpv.set_volume(new_vol)
-        self._show_osd("Без звука" if new_vol <= 0 else f"Громкость {int(round(new_vol))}%")
-
-    def _choose_audio(self, track: dict[str, Any]) -> None:
-        self._audio_wish = describe_track(track, self._audio_tracks)
-        self.mpv.set_audio(track["id"])
-        self._save_progress()
-
-    def _choose_subs_off(self) -> None:
-        self._sub_wish = "no"
-        self.mpv.set_subtitle("no")
-        self._save_progress()
-
-    def _choose_sub(self, track: dict[str, Any]) -> None:
-        self._sub_wish = describe_track(track, self._sub_tracks)
-        self.mpv.set_subtitle(track["id"])
-        self._save_progress()
-
-    def _pick_external_sub(self) -> None:
-        exts = " ".join(f"*{e}" for e in sorted(SUB_EXTS))
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Загрузить субтитры", self._get_last_open_dir(), f"Субтитры ({exts})"
-        )
-        if path:
-            self._remember_open_dir(path)
-            self.mpv.add_subtitle(path, title=Path(path).name, select=True)
-
-    def _toggle_subtitles_smart(self) -> None:
-        if any(t.get("selected") for t in self._sub_tracks):
-            self._choose_subs_off()
-            self._show_osd("Субтитры выключены")
-            return
-        if not self._sub_tracks:
-            self._show_osd("Субтитров нет")
-            return
-        chosen = None
-        if isinstance(self._sub_wish, dict):
-            chosen = match_track(self._sub_tracks, self._sub_wish)
-        if chosen is None:
-            for code in ("ru", "uk", "en"):
-                chosen = match_track(self._sub_tracks, {"lang": code, "forced": False})
-                if chosen is not None:
-                    break
-        if chosen is None:
-            chosen = self._sub_tracks[0]
-        self._choose_sub(chosen)
-        self._show_osd(f"Субтитры: {chosen['label']}")
-
-    def _nudge_sub_delay(self, delta: float) -> None:
-        self._sub_delay_sec = round(self._sub_delay_sec + delta, 2)
-        self.mpv.set_sub_delay(self._sub_delay_sec)
-        sign = "+" if self._sub_delay_sec > 0 else ""
-        self._show_osd(f"Сдвиг субтитров: {sign}{self._sub_delay_sec:.1f} с")
-
-    def _toggle_loudnorm(self) -> None:
-        nxt = not self.mpv.is_loudnorm_enabled()
-        self.mpv.set_loudnorm(nxt)
-        self._show_osd("Выравнивание громкости: вкл" if nxt else "Выравнивание громкости: выкл")
-
-    def _toggle_always_on_top(self) -> None:
-        self._always_on_top = not self._always_on_top
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._always_on_top)
-        self.show()
-        self._show_osd("Поверх всех окон: вкл" if self._always_on_top else "Поверх всех окон: выкл")
-
-    def _take_screenshot(self) -> None:
-        if self._mode != "player":
-            return
-        pics_dir = Path.home() / "Pictures" / "PlayTorr"
-        try:
-            pics_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pics_dir = self.backend.store.data_dir / "screenshots"
-            pics_dir.mkdir(parents=True, exist_ok=True)
-        out_path = pics_dir / f"playtorr_{time.strftime('%Y%m%d_%H%M%S')}.png"
-        self.mpv.screenshot_to_file(str(out_path))
-        self._show_osd(f"Скриншот сохранён: {out_path.name}")
-
-    def _show_media_info(self) -> None:
-        vcodec = self.mpv.get_property("video-codec") or "—"
-        vw = self.mpv.get_property("width") or 0
-        vh = self.mpv.get_property("height") or 0
-        fps = self.mpv.get_property("container-fps") or self.mpv.get_property("estimated-vf-fps") or 0
-        acodec = self.mpv.get_property("audio-codec-name") or "—"
-        hw = self.mpv.hwdec or "software"
-        lines = [
-            f"Видео: {vcodec} ({vw}×{vh}, {float(fps):.2f} fps)" if vw else f"Видео: {vcodec}",
-            f"Аудио: {acodec}   |   Декодер: {hw}",
-        ]
-        if self._source_kind == "torrent":
-            lines.append(f"Торрент: {self._osc_speed_text}   |   {self._osc_peers_text}   |   {self._osc_prog_text}")
-        QMessageBox.information(self, "Информация о медиа и потоке", "\n".join(lines))
-
-    def _show_video_context_menu(self) -> None:
-        menu = QMenu(self)
-        menu.setStyleSheet(MENU_QSS)
-        act_play = menu.addAction("Воспроизвести (Пробел)" if self.mpv.paused else "Пауза (Пробел)")
-        act_play.triggered.connect(self.mpv.toggle_pause)
-        menu.addSeparator()
-
-        m_audio = menu.addMenu("Аудиодорожки")
-        if not self._audio_tracks:
-            m_audio.addAction("Нет дорожек").setEnabled(False)
-        for tr in self._audio_tracks:
-            a = m_audio.addAction(tr["label"])
-            a.setCheckable(True)
-            a.setChecked(bool(tr.get("selected")))
-            a.triggered.connect(lambda _c=False, track=tr: self._choose_audio(track))
-
-        m_subs = menu.addMenu("Субтитры")
-        any_sub = any(tr.get("selected") for tr in self._sub_tracks)
-        a_off = m_subs.addAction("Выключены")
-        a_off.setCheckable(True)
-        a_off.setChecked(not any_sub)
-        a_off.triggered.connect(self._choose_subs_off)
-        for tr in self._sub_tracks:
-            a = m_subs.addAction(tr["label"])
-            a.setCheckable(True)
-            a.setChecked(bool(tr.get("selected")))
-            a.triggered.connect(lambda _c=False, track=tr: self._choose_sub(track))
-        m_subs.addSeparator()
-        m_subs.addAction("Загрузить файл субтитров…").triggered.connect(self._pick_external_sub)
-        m_subs.addAction("Сдвиг -0.1 с (Z)").triggered.connect(lambda: self._nudge_sub_delay(-0.1))
-        m_subs.addAction("Сдвиг +0.1 с (X)").triggered.connect(lambda: self._nudge_sub_delay(0.1))
-        m_subs.addAction("Сбросить сдвиг").triggered.connect(lambda: self._nudge_sub_delay(-self._sub_delay_sec))
-
-        m_speed = menu.addMenu("Скорость")
-        for spd in SPEED_LADDER:
-            a = m_speed.addAction(f"{spd:g}×")
-            a.setCheckable(True)
-            a.setChecked(abs(self.mpv.speed - spd) < 0.01)
-            a.triggered.connect(lambda _c=False, s=spd: (self.mpv.set_speed(s), self._show_osd(f"Скорость {s:g}×")))
-
-        menu.addSeparator()
-        a_norm = menu.addAction("Выравнивание громкости (ночной режим)")
-        a_norm.setCheckable(True)
-        a_norm.setChecked(self.mpv.is_loudnorm_enabled())
-        a_norm.triggered.connect(self._toggle_loudnorm)
-
-        a_top = menu.addAction("Поверх всех окон")
-        a_top.setCheckable(True)
-        a_top.setChecked(self._always_on_top)
-        a_top.triggered.connect(self._toggle_always_on_top)
-
-        menu.addSeparator()
-        menu.addAction("Сохранить кадр (S)").triggered.connect(self._take_screenshot)
-        menu.addAction("Информация о медиа и потоке (I)").triggered.connect(self._show_media_info)
-        menu.exec(QCursor.pos())
-
-    def _switch_episode_delta(self, delta: int) -> None:
-        if self._active_episode_index is None or not self._episodes:
-            return
-        target = self._active_episode_index + delta
-        if 0 <= target < len(self._episodes):
-            self._select_episode(target)
-
-    def _select_episode(self, ep_index: int) -> None:
-        self._save_progress()
-        self._cancel_next_ep()
-        self._pending_resume_sec = None
-        self._resume_fallback_tried = False
-        self._hide_resume_banner()
-        if self._source_kind == "local":
-            if 0 <= ep_index < len(self._episodes):
-                ep_path = self._episodes[ep_index].get("path")
-                if ep_path and Path(ep_path).is_file():
-                    self.open_local_video(Path(ep_path), build_playlist=True)
-            return
-        try:
-            self.backend.call_sync(self.backend.torrent.select_episode, ep_index)
-            self._set_buffer_text("Переключение серии...")
-            self._poll_torrent_status()
-        except Exception as exc:
-            QMessageBox.warning(self, "Ошибка", str(exc))
-
-    def _start_next_ep_countdown(self) -> None:
-        self._next_ep_countdown = 5
-        self._osc_next_ep_text = f"Следующая серия через {self._next_ep_countdown} с"
-        self._next_ep_timer.start()
-        self._push_osc_state()
-
-    def _tick_next_episode(self) -> None:
-        self._next_ep_countdown -= 1
-        if self._next_ep_countdown <= 0:
-            self._play_next_now()
-        else:
-            self._osc_next_ep_text = f"Следующая серия через {self._next_ep_countdown} с"
-            self._push_osc_state()
-
-    def _play_next_now(self) -> None:
-        self._cancel_next_ep()
-        self._switch_episode_delta(1)
-
-    def _cancel_next_ep(self) -> None:
-        self._next_ep_timer.stop()
-        if self._osc_next_ep_text:
-            self._osc_next_ep_text = ""
-            self._push_osc_state()
 
     # --- Полный экран, настройки, сохранение ---
 
@@ -2741,11 +1190,69 @@ class MainWindow(QMainWindow):
     def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
         if hasattr(self, "dnd_overlay"):
             self.dnd_overlay.hide()
+
+        # Всплывающая миниатюра над seekbar для уже скачанных участков
+        self._thumb_service = ThumbnailService(self)
+        self._thumb_service.thumbnailReady.connect(self._on_thumbnail_ready)
+        self._thumb_hover_ratio = 0.0
+        self._thumb_hover_bucket = -1
+        self._thumb_popup = QFrame(self)
+        self._thumb_popup.setWindowFlags(
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self._thumb_popup.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._thumb_popup.setStyleSheet(
+            "QFrame { background: rgba(12, 15, 22, 238); border: 1px solid rgba(255,255,255,0.18); border-radius: 6px; }"
+        )
+        tp_l = QVBoxLayout(self._thumb_popup)
+        tp_l.setContentsMargins(4, 4, 4, 4)
+        tp_l.setSpacing(2)
+        self._thumb_img_lbl = QLabel()
+        self._thumb_img_lbl.setFixedSize(208, 117)
+        self._thumb_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb_img_lbl.setStyleSheet("border: none; background: #000000; border-radius: 4px;")
+        self._thumb_time_lbl = QLabel("")
+        self._thumb_time_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb_time_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #e2e8f0; border: none; background: transparent;")
+        tp_l.addWidget(self._thumb_img_lbl)
+        tp_l.addWidget(self._thumb_time_lbl)
+        self._thumb_popup.hide()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
         if hasattr(self, "dnd_overlay"):
             self.dnd_overlay.hide()
+
+        # Всплывающая миниатюра над seekbar для уже скачанных участков
+        self._thumb_service = ThumbnailService(self)
+        self._thumb_service.thumbnailReady.connect(self._on_thumbnail_ready)
+        self._thumb_hover_ratio = 0.0
+        self._thumb_hover_bucket = -1
+        self._thumb_popup = QFrame(self)
+        self._thumb_popup.setWindowFlags(
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self._thumb_popup.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._thumb_popup.setStyleSheet(
+            "QFrame { background: rgba(12, 15, 22, 238); border: 1px solid rgba(255,255,255,0.18); border-radius: 6px; }"
+        )
+        tp_l = QVBoxLayout(self._thumb_popup)
+        tp_l.setContentsMargins(4, 4, 4, 4)
+        tp_l.setSpacing(2)
+        self._thumb_img_lbl = QLabel()
+        self._thumb_img_lbl.setFixedSize(208, 117)
+        self._thumb_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb_img_lbl.setStyleSheet("border: none; background: #000000; border-radius: 4px;")
+        self._thumb_time_lbl = QLabel("")
+        self._thumb_time_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb_time_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #e2e8f0; border: none; background: transparent;")
+        tp_l.addWidget(self._thumb_img_lbl)
+        tp_l.addWidget(self._thumb_time_lbl)
+        self._thumb_popup.hide()
         md = event.mimeData()
         if md.hasUrls():
             for url in md.urls():

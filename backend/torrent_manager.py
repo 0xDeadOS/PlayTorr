@@ -28,12 +28,181 @@ from backend.mkv_index import (
 )
 from backend.mp4_index import parse_mp4_time_index
 
-logger = logging.getLogger("torrentvideop.torrent")
+logger = logging.getLogger("playtorr.torrent")
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".flv"}
 SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt"}
+AUDIO_EXTENSIONS = {".mka", ".ac3", ".eac3", ".dts", ".flac", ".aac", ".ogg", ".opus", ".mp3", ".wav"}
+
+
+def match_external_audio_for_video(
+    video_stem: str,
+    audio_files: list[dict[str, Any]],
+    total_videos: int,
+) -> list[dict[str, Any]]:
+    """Подбирает внешние аудиодорожки (.mka и др.) к серии по имени или номеру сезона/серии."""
+    return match_subtitles_for_video(video_stem, audio_files, total_videos)
+
+
+def build_network_settings(
+    interface: str = "",
+    listen_port: int = 6881,
+    encryption_mode: str = "enabled",
+) -> dict[str, Any]:
+    """Формирует словарь настроек сети libtorrent (интерфейс VPN, порт и шифрование)."""
+    port = max(1024, min(65535, int(listen_port or 6881)))
+    iface = (interface or "").strip()
+    if iface:
+        listen_ifaces = f"{iface}:{port}"
+        outgoing_ifaces = iface
+    else:
+        listen_ifaces = f"0.0.0.0:{port},[::]:{port}"
+        outgoing_ifaces = ""
+
+    mode = (encryption_mode or "enabled").strip().lower()
+    if mode == "forced":
+        in_pol = lt.enc_policy.pe_forced
+        out_pol = lt.enc_policy.pe_forced
+        enc_lvl = lt.enc_level.pe_rc4
+    elif mode == "disabled":
+        in_pol = lt.enc_policy.pe_disabled
+        out_pol = lt.enc_policy.pe_disabled
+        enc_lvl = lt.enc_level.pe_plaintext
+    else:
+        in_pol = lt.enc_policy.pe_enabled
+        out_pol = lt.enc_policy.pe_enabled
+        enc_lvl = lt.enc_level.pe_both
+
+    return {
+        "listen_interfaces": listen_ifaces,
+        "outgoing_interfaces": outgoing_ifaces,
+        "in_enc_policy": in_pol,
+        "out_enc_policy": out_pol,
+        "allowed_enc_level": enc_lvl,
+    }
 EPISODE_PATTERN = re.compile(r"(?:s(\d+)[ ._-]*e(\d+)|(?:ep|episode|серия)[ ._-]*(\d+))", re.IGNORECASE)
+_SEASON_EP_RE = re.compile(
+    r"(?:s(\d{1,2})[\s._-]*e(\d{1,3})|(?<!\d)(\d{1,2})x(\d{1,3})(?!\d))",
+    re.IGNORECASE,
+)
+_EXPLICIT_EP_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s._\-\[\(]))(?:ep(?:isode)?|серия|e)[\s._-]*(\d{1,3})(?!\d)",
+    re.IGNORECASE,
+)
+_ANIME_DASH_EP_RE = re.compile(
+    r"(?:^|[\s._])-\s*(\d{1,3})(?:v\d+)?(?=$|[\s._\-\[\(])",
+    re.IGNORECASE,
+)
+_ANIME_HASH_EP_RE = re.compile(r"#(\d{1,3})(?!\d)")
+_BRACKETS_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
+_TECH_TOKENS_RE = re.compile(
+    r"\b(?:\d{3,4}p|4k|uhd|hdr\d*|x264|x265|h\.?264|h\.?265|hevc|av1|aac|ac3|eac3|dts|flac|\d+bit|[257]\.[01]|19\d{2}|20\d{2})\b",
+    re.IGNORECASE,
+)
 NATURAL_SPLIT_RE = re.compile(r"(\d+)")
+
+
+def decode_subtitle_bytes(raw: bytes) -> str:
+    """Надёжно декодирует байты субтитров с проверкой BOM, эвристикой UTF-16, UTF-8 и CP1251."""
+    if not raw:
+        return ""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+
+    # Эвристика UTF-16 без BOM: много нулевых байтов на чётных или нечётных позициях
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        sample = raw[: min(len(raw), 512)]
+        half = max(1, len(sample) // 2)
+        even_zeros = sample[0::2].count(0)
+        odd_zeros = sample[1::2].count(0)
+        if odd_zeros / half > 0.35 and even_zeros / half < 0.05:
+            try:
+                return raw.decode("utf-16-le")
+            except UnicodeDecodeError:
+                pass
+        elif even_zeros / half > 0.35 and odd_zeros / half < 0.05:
+            try:
+                return raw.decode("utf-16-be")
+            except UnicodeDecodeError:
+                pass
+
+    for enc in ("utf-8", "cp1251", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def extract_episode_key(stem: str) -> tuple[int | None, int] | None:
+    """Извлекает числовой ключ (season, episode) из имени видео или субтитров."""
+    text = str(stem or "").strip()
+    if not text:
+        return None
+    m_se = _SEASON_EP_RE.search(text)
+    if m_se:
+        if m_se.group(1) is not None:
+            return int(m_se.group(1)), int(m_se.group(2))
+        return int(m_se.group(3)), int(m_se.group(4))
+
+    cleaned = _BRACKETS_RE.sub(" ", text)
+    cleaned = _TECH_TOKENS_RE.sub(" ", cleaned)
+
+    m_ep = _EXPLICIT_EP_RE.search(cleaned)
+    if m_ep:
+        return None, int(m_ep.group(1))
+
+    m_dash = _ANIME_DASH_EP_RE.search(cleaned)
+    if m_dash:
+        return None, int(m_dash.group(1))
+
+    m_hash = _ANIME_HASH_EP_RE.search(cleaned)
+    if m_hash:
+        return None, int(m_hash.group(1))
+
+    return None
+
+
+def match_subtitles_for_video(
+    video_stem: str,
+    subs: list[dict[str, Any]],
+    total_videos: int,
+) -> list[dict[str, Any]]:
+    """Подбирает субтитры для видеофайла по имени или числовому номеру сезона/серии."""
+    matched: list[dict[str, Any]] = []
+    v_stem = str(video_stem or "")
+    v_stem_lower = v_stem.lower()
+    v_key = extract_episode_key(v_stem)
+
+    for sub in subs:
+        s_stem = str(sub.get("stem") or "")
+        s_stem_lower = s_stem.lower()
+        if total_videos == 1:
+            matched.append(sub)
+            continue
+        if (
+            s_stem_lower == v_stem_lower
+            or s_stem_lower.startswith(v_stem_lower + ".")
+            or s_stem_lower.startswith(v_stem_lower + "_")
+            or s_stem_lower.startswith(v_stem_lower + "-")
+            or s_stem_lower.startswith(v_stem_lower + " ")
+        ):
+            matched.append(sub)
+            continue
+        if v_key is not None:
+            s_key = extract_episode_key(s_stem)
+            if s_key is not None:
+                v_season, v_ep = v_key
+                s_season, s_ep = s_key
+                if v_ep == s_ep and (
+                    v_season == s_season or v_season is None or s_season is None
+                ):
+                    matched.append(sub)
+    return matched
 
 DHT_ROUTERS = [
     ("router.bittorrent.com", 6881),
@@ -212,6 +381,7 @@ class TorrentManager:
         download_dir: Path,
         resume_dir: Path | None = None,
         on_download_path: Any = None,
+        on_quota_tick: Any = None,
     ) -> None:
         self.download_dir = Path(download_dir).resolve()
         self.download_dir.mkdir(parents=True, exist_ok=True)
@@ -219,6 +389,8 @@ class TorrentManager:
         if self.resume_dir is not None:
             self.resume_dir.mkdir(parents=True, exist_ok=True)
         self._on_download_path = on_download_path
+        self._on_quota_tick = on_quota_tick
+        self._last_quota_check_at: float = time.monotonic()
         self._last_resume_save_at: float = 0.0
         self._resume_save_event: asyncio.Event | None = None
         self._removed_event: asyncio.Event | None = None
@@ -257,6 +429,8 @@ class TorrentManager:
 
         self._episodes: list[dict[str, Any]] = []
         self._subtitle_files: list[dict[str, Any]] = []
+        self._audio_files: list[dict[str, Any]] = []
+        self._full_download_files: set[int] = set()
         self._active_episode_index: int | None = None
         self._active_file_index: int | None = None
         self._active_first_piece: int = 0
@@ -427,17 +601,26 @@ class TorrentManager:
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
     def _register_torrent_root(self) -> None:
-        """Регистрирует корневую папку/файл раздачи для безопасной очистки кэша."""
+        """Регистрирует корневую папку/файл и полный список файлов раздачи для безопасной очистки кэша."""
         if self._on_download_path is None or not self._torrent_info or not self._info_hash:
             return
         try:
             fs = self._torrent_info.files()
-            if fs.num_files() <= 0:
+            num_files = int(fs.num_files())
+            if num_files <= 0:
                 return
             first_rel = fs.file_path(0).replace("\\", "/")
             top = first_rel.split("/", 1)[0]
-            if top and top not in (".", ".."):
-                root_path = (self._save_path / top).resolve()
+            if not top or top in (".", ".."):
+                return
+            root_path = (self._save_path / top).resolve()
+            file_paths = [
+                (self._save_path / fs.file_path(i).replace("\\", "/")).resolve()
+                for i in range(num_files)
+            ]
+            try:
+                self._on_download_path(self._info_hash, root_path, file_paths, self._save_path)
+            except TypeError:
                 self._on_download_path(self._info_hash, root_path)
         except Exception:
             pass
@@ -470,6 +653,69 @@ class TorrentManager:
         if self._upload_limit_bps > 0:
             return min(UPLOAD_LIMIT_WHILE_DOWNLOADING, self._upload_limit_bps)
         return UPLOAD_LIMIT_WHILE_DOWNLOADING
+
+    def set_network_settings(
+        self,
+        interface: str = "",
+        listen_port: int = 6881,
+        encryption_mode: str = "enabled",
+    ) -> None:
+        """Динамически применяет настройки сетевого интерфейса (VPN), порта и шифрования."""
+        try:
+            self._session.apply_settings(
+                build_network_settings(
+                    interface=interface,
+                    listen_port=listen_port,
+                    encryption_mode=encryption_mode,
+                )
+            )
+        except Exception as exc:
+            logger.warning("Не удалось применить сетевые настройки libtorrent: %s", exc)
+
+    def set_full_download_files(self, file_indices: list[int]) -> list[int]:
+        """Помечает выбранные файлы для полного фонового скачивания («скачать сезон на потом»)."""
+        valid: set[int] = set()
+        if self._torrent_info:
+            num_files = int(self._torrent_info.files().num_files())
+            for fi in file_indices:
+                idx = int(fi)
+                if 0 <= idx < num_files:
+                    valid.add(idx)
+        else:
+            valid = {int(fi) for fi in file_indices if int(fi) >= 0}
+        self._full_download_files = valid
+        if self._handle and self._handle.is_valid() and self._torrent_info:
+            for fi in valid:
+                try:
+                    if self._handle.file_priority(fi) == 0:
+                        self._handle.file_priority(fi, 1)
+                except Exception:
+                    continue
+            if self._active_file_index is not None:
+                self._apply_sliding_window(self._cursor_piece, force_clear=False)
+        return sorted(valid)
+
+    def get_full_download_files(self) -> list[int]:
+        return sorted(self._full_download_files)
+
+    def pin_audio_file(self, file_index: int) -> None:
+        """Выставляет фоновый приоритет для внешнего аудиофайла при подключении."""
+        if not self._handle or not self._handle.is_valid() or not self._torrent_info:
+            return
+        try:
+            num_files = int(self._torrent_info.files().num_files())
+            fi = int(file_index)
+            if 0 <= fi < num_files and self._handle.file_priority(fi) == 0:
+                self._handle.file_priority(fi, 1)
+        except Exception:
+            pass
+
+    def get_episode_audio_files(self, episode_index: int | None = None) -> list[dict[str, Any]]:
+        """Возвращает внешние аудиофайлы (.mka и др.), сопоставленные с серией."""
+        idx = self._active_episode_index if episode_index is None else episode_index
+        if idx is None or not (0 <= idx < len(self._episodes)):
+            return []
+        return list(self._episodes[idx].get("audio_files") or [])
 
     def set_speed_limits(self, download_kbps: int, upload_kbps: int) -> None:
         """Задаёт лимиты скорости скачивания/отдачи (КБ/с, 0 = без лимита)."""
@@ -645,6 +891,17 @@ class TorrentManager:
                                     self.request_resume_save(flush=False)
                             except Exception:
                                 pass
+                        # Периодическая проверка дисковой квоты во время активной закачки (раз в 45 секунд)
+                        if (
+                            self._on_quota_tick is not None
+                            and (status.download_rate > 0 or bool(self._open_pieces))
+                            and time.monotonic() - self._last_quota_check_at >= 45.0
+                        ):
+                            self._last_quota_check_at = time.monotonic()
+                            try:
+                                self._on_quota_tick(self._info_hash)
+                            except Exception:
+                                pass
             except Exception as exc:
                 logger.debug("Исключение в _maintenance_loop: %s", exc)
             await asyncio.sleep(0.25)
@@ -681,6 +938,8 @@ class TorrentManager:
         self._error_message = None
         self._episodes = []
         self._subtitle_files = []
+        self._audio_files = []
+        self._full_download_files = set()
         self._active_episode_index = None
         self._active_file_index = None
         self._active_first_piece = 0
@@ -854,6 +1113,8 @@ class TorrentManager:
         except Exception:
             pass
 
+        await self._on_metadata_ready(preferred_file_index=preferred_file_index)
+
         if extra_peers:
             for host, port in extra_peers:
                 try:
@@ -861,7 +1122,6 @@ class TorrentManager:
                 except Exception:
                     pass
 
-        await self._on_metadata_ready(preferred_file_index=preferred_file_index)
         return self.get_status()
 
     def connect_peer(self, host: str, port: int) -> None:
@@ -881,6 +1141,7 @@ class TorrentManager:
 
         raw_videos: list[dict[str, Any]] = []
         raw_subs: list[dict[str, Any]] = []
+        raw_audio: list[dict[str, Any]] = []
 
         for idx in range(fs.num_files()):
             rel_path = fs.file_path(idx).replace("\\", "/")
@@ -909,6 +1170,20 @@ class TorrentManager:
                         "size": size,
                     }
                 )
+            elif ext in AUDIO_EXTENSIONS and size > 0:
+                parent_name = Path(rel_path).parent.name
+                label = f"{parent_name} — {Path(name).stem}" if parent_name and parent_name != "." else Path(name).stem
+                raw_audio.append(
+                    {
+                        "file_index": idx,
+                        "rel_path": rel_path,
+                        "name": name,
+                        "stem": Path(name).stem.lower(),
+                        "ext": ext,
+                        "size": size,
+                        "label": label,
+                    }
+                )
 
         # Фильтруем явные sample/trailer-файлы, если в раздаче есть полноценные серии (>= 100 МБ)
         max_video_size = max((v["size"] for v in raw_videos), default=0)
@@ -931,9 +1206,11 @@ class TorrentManager:
         for ep_idx, video in enumerate(raw_videos):
             video["index"] = ep_idx
             video["subtitles"] = self._match_subtitles_for_video(video, raw_subs, len(raw_videos))
+            video["audio_files"] = match_external_audio_for_video(video["stem"], raw_audio, len(raw_videos))
 
         self._episodes = raw_videos
         self._subtitle_files = raw_subs
+        self._audio_files = raw_audio
         self._register_torrent_root()
         self._metadata_ready_event.set()
 
@@ -957,24 +1234,7 @@ class TorrentManager:
         subs: list[dict[str, Any]],
         total_videos: int,
     ) -> list[dict[str, Any]]:
-        matched: list[dict[str, Any]] = []
-        v_stem = video["stem"]
-        v_ep_match = EPISODE_PATTERN.search(v_stem)
-        v_ep_tag = v_ep_match.group(0).lower() if v_ep_match else None
-
-        for sub in subs:
-            s_stem = sub["stem"]
-            if total_videos == 1:
-                matched.append(sub)
-                continue
-            if s_stem == v_stem or s_stem.startswith(v_stem + ".") or s_stem.startswith(v_stem + "_") or s_stem.startswith(v_stem + "-"):
-                matched.append(sub)
-                continue
-            if v_ep_tag:
-                s_ep_match = EPISODE_PATTERN.search(s_stem)
-                if s_ep_match and s_ep_match.group(0).lower() == v_ep_tag:
-                    matched.append(sub)
-        return matched
+        return match_subtitles_for_video(video["stem"], subs, total_videos)
 
     def select_episode(self, episode_index: int) -> dict[str, Any]:
         if not self._handle or not self._torrent_info or not self._episodes:
@@ -1396,6 +1656,24 @@ class TorrentManager:
                     if prefetched_any:
                         self._prefetch_active_episode_index = next_idx
 
+        # Фоновое полное скачивание выбранных пользователем файлов («скачать сезон на потом»)
+        if self._full_download_files:
+            fs_full = self._torrent_info.files()
+            num_files_full = int(fs_full.num_files())
+            for full_fi in list(self._full_download_files):
+                if not (0 <= full_fi < num_files_full):
+                    continue
+                f_size_full = int(fs_full.file_size(full_fi))
+                if f_size_full <= 0:
+                    continue
+                if self._handle.file_priority(full_fi) == 0:
+                    self._handle.file_priority(full_fi, 1)
+                fp_full = int(self._torrent_info.map_file(full_fi, 0, 1).piece)
+                lp_full = int(self._torrent_info.map_file(full_fi, f_size_full - 1, 1).piece)
+                for p in range(fp_full, lp_full + 1):
+                    if not self._handle.have_piece(p):
+                        desired.setdefault(p, 1)
+
         # Защищаем активные probe-, индекс- и субтитровые куски от сброса в _maintenance_loop
         num_pieces_total = int(self._torrent_info.num_pieces())
         for p, cnt in list(self._pinned_pieces.items()):
@@ -1667,32 +1945,31 @@ class TorrentManager:
         if not info:
             raise FileNotFoundError(f"Файл субтитров {sub_file_index} не найден")
         raw = await self.read_entire_file_bytes(sub_file_index)
-        text = None
-        for enc in ("utf-8-sig", "cp1251", "latin-1"):
-            try:
-                text = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
-        if text is None:
-            text = raw.decode("utf-8", errors="replace")
+        text = decode_subtitle_bytes(raw)
         safe_name = f"{self._info_hash or 'sub'}_{sub_file_index}_{info['name']}"
         out_path = out_dir / safe_name
         out_path.write_text(text, encoding="utf-8")
         return out_path
 
-    def _compute_downloaded_ranges(self) -> list[list[float]]:
+    def _compute_downloaded_ranges(self, pieces: Any = None) -> list[list[float]]:
         if not self._handle or not self._torrent_info or self._active_file_index is None:
             return []
         first_p = self._active_first_piece
         last_p = self._active_last_piece
         total_p = max(1, last_p - first_p + 1)
 
+        use_bitfield = False
+        if pieces is not None:
+            try:
+                use_bitfield = len(pieces) > last_p
+            except TypeError:
+                use_bitfield = False
+
         ranges: list[list[float]] = []
         run_start: int | None = None
 
         for idx in range(total_p):
-            have = self._handle.have_piece(first_p + idx)
+            have = bool(pieces[first_p + idx]) if use_bitfield else bool(self._handle.have_piece(first_p + idx))
             if have and run_start is None:
                 run_start = idx
             elif not have and run_start is not None:
@@ -1735,7 +2012,10 @@ class TorrentManager:
                 "downloaded_ranges": [],
             }
 
-        status = self._handle.status()
+        if hasattr(lt, "status_flags_t") and hasattr(lt.status_flags_t, "query_pieces"):
+            status = self._handle.status(lt.status_flags_t.query_pieces)
+        else:
+            status = self._handle.status()
         has_meta = bool(status.has_metadata and self._torrent_info is not None)
 
         state = "metadata"
@@ -1774,6 +2054,8 @@ class TorrentManager:
                     "progress": round(min(1.0, max(0.0, prog)), 4),
                     "is_active": f_idx == self._active_file_index,
                     "is_prefetching": ep["index"] == self._prefetch_active_episode_index,
+                    "is_full_download": f_idx in self._full_download_files,
+                    "audio_files": list(ep.get("audio_files") or []),
                 }
             )
 
@@ -1792,5 +2074,5 @@ class TorrentManager:
             "active_episode_index": self._active_episode_index,
             "active_file_index": self._active_file_index,
             "file_progress": round(min(1.0, max(0.0, active_file_progress)), 4),
-            "downloaded_ranges": self._compute_downloaded_ranges() if has_meta else [],
+            "downloaded_ranges": self._compute_downloaded_ranges(getattr(status, "pieces", None)) if has_meta else [],
         }

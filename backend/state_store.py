@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger("playtorr.state")
 
 
 RESUME_MIN_SECONDS = 5.0
@@ -79,6 +82,7 @@ class StateStore:
         self.default_download_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._load_failed = False
         self._state: dict[str, Any] = self._load()
 
     def _default_state(self) -> dict[str, Any]:
@@ -101,10 +105,43 @@ class StateStore:
                 "upload_limit_kbps": 0,
                 "preferred_audio_langs": "",
                 "preferred_sub_langs": "",
+                "network_interface": "",
+                "listen_port": 6881,
+                "encryption_mode": "enabled",
+                "hdr_enabled": False,
             },
             "history": {},
             "managed_downloads": [],
+            "managed_torrents": {},
+            "known_download_dirs": [str(self.default_download_dir)],
         }
+
+    def _backup_corrupt_state_file(self) -> None:
+        if not self.state_file.exists():
+            return
+        ts = int(time.time())
+        bak_path = self.state_file.with_name(f"state.json.{ts}.bak")
+        counter = 1
+        while bak_path.exists():
+            bak_path = self.state_file.with_name(f"state.json.{ts}.{counter}.bak")
+            counter += 1
+        try:
+            self.state_file.replace(bak_path)
+            logger.warning("Повреждённый state.json сохранён в резервную копию: %s", bak_path)
+        except OSError as exc:
+            logger.warning("Не удалось создать резервную копию state.json: %s", exc)
+
+    def _append_known_dir_to_list(self, dirs: list[str], raw_path: str | Path | None) -> bool:
+        if not raw_path:
+            return False
+        s = str(raw_path).strip()
+        if not s:
+            return False
+        norm = os.path.normcase(os.path.normpath(s))
+        if any(os.path.normcase(os.path.normpath(existing)) == norm for existing in dirs):
+            return False
+        dirs.append(s)
+        return True
 
     def _load(self) -> dict[str, Any]:
         if not self.state_file.exists():
@@ -113,27 +150,83 @@ class StateStore:
             return state
         try:
             raw = self.state_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            logger.warning("Не удалось прочитать state.json (%s); перезапись заблокирована", exc)
+            self._load_failed = True
+            return self._default_state()
+
+        try:
             parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                return self._default_state()
+        except json.JSONDecodeError as exc:
+            logger.warning("Повреждённый JSON в state.json: %s", exc)
+            self._backup_corrupt_state_file()
             state = self._default_state()
-            if isinstance(parsed.get("settings"), dict):
-                state["settings"].update(parsed["settings"])
-            if isinstance(parsed.get("history"), dict):
-                state["history"] = parsed["history"]
-            if isinstance(parsed.get("managed_downloads"), list):
-                state["managed_downloads"] = [
-                    str(p) for p in parsed["managed_downloads"] if isinstance(p, str) and p.strip()
+            self._save_dict(state)
+            return state
+
+        if not isinstance(parsed, dict):
+            logger.warning("Некорректная структура state.json (ожидался объект JSON)")
+            self._backup_corrupt_state_file()
+            state = self._default_state()
+            self._save_dict(state)
+            return state
+
+        state = self._default_state()
+        if isinstance(parsed.get("settings"), dict):
+            state["settings"].update(parsed["settings"])
+        if isinstance(parsed.get("history"), dict):
+            state["history"] = parsed["history"]
+        if isinstance(parsed.get("managed_downloads"), list):
+            state["managed_downloads"] = [
+                str(p) for p in parsed["managed_downloads"] if isinstance(p, str) and p.strip()
+            ]
+        raw_mt = parsed.get("managed_torrents")
+        if isinstance(raw_mt, dict):
+            cleaned_mt: dict[str, dict[str, Any]] = {}
+            for k, v in raw_mt.items():
+                if not isinstance(v, dict):
+                    continue
+                norm_k = _normalize_history_key(str(k))
+                root_val = str(v.get("root") or "").strip()
+                save_val = str(v.get("save_path") or "").strip()
+                files_val = [
+                    str(f) for f in (v.get("files") or []) if isinstance(f, str) and f.strip()
                 ]
-            migrated = self._migrate_legacy_dist_paths(state)
-            # Убедимся, что папка загрузок существует
+                if root_val or files_val:
+                    cleaned_mt[norm_k] = {
+                        "root": root_val,
+                        "save_path": save_val,
+                        "files": files_val,
+                    }
+            state["managed_torrents"] = cleaned_mt
+
+        known_dirs: list[str] = []
+        raw_known = parsed.get("known_download_dirs")
+        if isinstance(raw_known, list):
+            for p in raw_known:
+                if isinstance(p, str) and p.strip():
+                    self._append_known_dir_to_list(known_dirs, p)
+        self._append_known_dir_to_list(known_dirs, self.default_download_dir)
+        self._append_known_dir_to_list(known_dirs, state["settings"].get("download_dir"))
+        state["known_download_dirs"] = known_dirs
+
+        migrated = self._migrate_legacy_dist_paths(state)
+
+        # Проверяем/создаём папку загрузок отдельно от парсинга state.json,
+        # чтобы недоступный внешний диск не стирал историю и настройки.
+        try:
             dl_dir = Path(state["settings"]["download_dir"])
             dl_dir.mkdir(parents=True, exist_ok=True)
-            if migrated:
-                self._save_dict(state)
-            return state
-        except (OSError, json.JSONDecodeError):
-            return self._default_state()
+        except OSError as exc:
+            logger.warning(
+                "Папка загрузок недоступна (%s): %s. История и настройки сохранены.",
+                state["settings"].get("download_dir"),
+                exc,
+            )
+
+        if migrated:
+            self._save_dict(state)
+        return state
 
     def _migrate_legacy_dist_paths(self, state: dict[str, Any]) -> bool:
         """Автоматически обновляет пути dist/TorrentVideoP -> dist/PlayTorr после переименования сборки."""
@@ -186,6 +279,39 @@ class StateStore:
                     if mapped != val:
                         entry[field] = mapped
                         changed = True
+
+        mt = state.get("managed_torrents")
+        if isinstance(mt, dict):
+            for info in mt.values():
+                if not isinstance(info, dict):
+                    continue
+                for field in ("root", "save_path"):
+                    val = info.get(field)
+                    if isinstance(val, str) and val:
+                        mapped = _remap(val)
+                        if mapped != val:
+                            info[field] = mapped
+                            changed = True
+                files_list = info.get("files")
+                if isinstance(files_list, list):
+                    remapped_files = []
+                    for f in files_list:
+                        mapped = _remap(str(f))
+                        if mapped != f:
+                            changed = True
+                        remapped_files.append(mapped)
+                    info["files"] = remapped_files
+
+        known_dirs = state.get("known_download_dirs")
+        if isinstance(known_dirs, list):
+            new_known: list[str] = []
+            for d in known_dirs:
+                mapped = _remap(str(d))
+                if mapped != d:
+                    changed = True
+                self._append_known_dir_to_list(new_known, mapped)
+            state["known_download_dirs"] = new_known
+
         return changed
 
     def _save_dict(self, data: dict[str, Any]) -> None:
@@ -212,6 +338,9 @@ class StateStore:
 
     def _save(self) -> None:
         with self._lock:
+            if self._load_failed:
+                logger.warning("Сохранение пропущено, т.к. предыдущее чтение state.json завершилось ошибкой I/O")
+                return
             self._save_dict(self._state)
 
     def get_settings(self) -> dict[str, Any]:
@@ -237,11 +366,19 @@ class StateStore:
         upload_limit_kbps: int | None = None,
         preferred_audio_langs: str | None = None,
         preferred_sub_langs: str | None = None,
+        network_interface: str | None = None,
+        listen_port: int | None = None,
+        encryption_mode: str | None = None,
+        hdr_enabled: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if download_dir is not None and download_dir.strip():
+                prev_dir = str(self._state["settings"].get("download_dir") or "")
                 target = Path(download_dir.strip()).expanduser().resolve()
                 target.mkdir(parents=True, exist_ok=True)
+                known = self._state.setdefault("known_download_dirs", [])
+                self._append_known_dir_to_list(known, prev_dir)
+                self._append_known_dir_to_list(known, str(target))
                 self._state["settings"]["download_dir"] = str(target)
             if cleanup_on_exit is not None:
                 self._state["settings"]["cleanup_on_exit"] = bool(cleanup_on_exit)
@@ -275,11 +412,26 @@ class StateStore:
                 self._state["settings"]["preferred_audio_langs"] = str(preferred_audio_langs).strip()
             if preferred_sub_langs is not None:
                 self._state["settings"]["preferred_sub_langs"] = str(preferred_sub_langs).strip()
+            if network_interface is not None:
+                self._state["settings"]["network_interface"] = str(network_interface).strip()
+            if listen_port is not None:
+                self._state["settings"]["listen_port"] = max(1024, min(65535, int(listen_port)))
+            if encryption_mode is not None:
+                mode = str(encryption_mode).strip().lower()
+                self._state["settings"]["encryption_mode"] = mode if mode in ("enabled", "forced", "disabled") else "enabled"
+            if hdr_enabled is not None:
+                self._state["settings"]["hdr_enabled"] = bool(hdr_enabled)
             self._save()
             return self.get_settings()
 
-    def register_managed_download(self, path: str | Path, info_hash: str | None = None) -> None:
-        """Регистрирует путь раздачи, который безопасно удалять при очистке кэша."""
+    def register_managed_download(
+        self,
+        path: str | Path,
+        info_hash: str | None = None,
+        files: list[str | Path] | None = None,
+        save_path: str | Path | None = None,
+    ) -> None:
+        """Регистрирует раздачу и список её файлов, которые безопасно удалять при очистке кэша."""
         if not path:
             return
         with self._lock:
@@ -293,10 +445,80 @@ class StateStore:
                 changed = True
             if info_hash:
                 key = _normalize_history_key(info_hash)
+                mt = self._state.setdefault("managed_torrents", {})
+                resolved_save = str(Path(save_path).resolve()) if save_path else str(Path(resolved).parent)
+                resolved_files = [str(Path(f).resolve()) for f in files] if files else []
+                prev_info = mt.get(key) if isinstance(mt.get(key), dict) else {}
+                new_info = {
+                    "root": resolved,
+                    "save_path": resolved_save,
+                    "files": resolved_files if resolved_files else list(prev_info.get("files") or []),
+                }
+                if prev_info != new_info:
+                    mt[key] = new_info
+                    changed = True
+                known = self._state.setdefault("known_download_dirs", [])
+                if self._append_known_dir_to_list(known, resolved_save):
+                    changed = True
                 entry = self._state["history"].get(key)
                 if isinstance(entry, dict) and entry.get("managed_path") != resolved:
                     entry["managed_path"] = resolved
                     changed = True
+            if changed:
+                self._save()
+
+    def get_managed_torrent(self, info_hash: str) -> dict[str, Any] | None:
+        with self._lock:
+            key = _normalize_history_key(info_hash)
+            info = (self._state.get("managed_torrents") or {}).get(key)
+            if not isinstance(info, dict):
+                return None
+            return {
+                "root": str(info.get("root") or ""),
+                "save_path": str(info.get("save_path") or ""),
+                "files": list(info.get("files") or []),
+            }
+
+    def get_all_managed_torrents(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            raw = self._state.get("managed_torrents") or {}
+            out: dict[str, dict[str, Any]] = {}
+            for k, v in raw.items():
+                if not isinstance(v, dict):
+                    continue
+                out[str(k)] = {
+                    "root": str(v.get("root") or ""),
+                    "save_path": str(v.get("save_path") or ""),
+                    "files": list(v.get("files") or []),
+                }
+            return out
+
+    def remove_managed_torrent(self, info_hash: str) -> None:
+        """Удаляет запись о файлах торрента из managed_torrents и сбрасывает managed_path в истории."""
+        if not info_hash:
+            return
+        with self._lock:
+            key = _normalize_history_key(info_hash)
+            mt = self._state.get("managed_torrents") or {}
+            removed = mt.pop(key, None)
+            changed = removed is not None
+            removed_root = str(removed.get("root") or "") if isinstance(removed, dict) else ""
+            if removed_root:
+                norm_root = os.path.normcase(removed_root)
+                still_used = any(
+                    isinstance(info, dict) and os.path.normcase(str(info.get("root") or "")) == norm_root
+                    for info in mt.values()
+                )
+                if not still_used:
+                    managed = [str(p) for p in (self._state.get("managed_downloads") or [])]
+                    new_managed = [p for p in managed if os.path.normcase(p) != norm_root]
+                    if len(new_managed) != len(managed):
+                        self._state["managed_downloads"] = new_managed
+                        changed = True
+            entry = self._state["history"].get(key)
+            if isinstance(entry, dict) and entry.get("managed_path"):
+                entry["managed_path"] = None
+                changed = True
             if changed:
                 self._save()
 
@@ -318,10 +540,14 @@ class StateStore:
     def clear_managed_downloads(self) -> None:
         with self._lock:
             self._state["managed_downloads"] = []
+            self._state["managed_torrents"] = {}
+            for entry in self._state["history"].values():
+                if isinstance(entry, dict) and entry.get("managed_path"):
+                    entry["managed_path"] = None
             self._save()
 
     def remove_managed_download(self, path: str | Path) -> None:
-        """Удаляет путь из managed_downloads и сбрасывает managed_path у записей истории (история сохраняется)."""
+        """Удаляет путь из managed_downloads/managed_torrents и сбрасывает managed_path у записей истории."""
         if not path:
             return
         with self._lock:
@@ -332,6 +558,13 @@ class StateStore:
             changed = len(new_managed) != len(managed)
             if changed:
                 self._state["managed_downloads"] = new_managed
+            mt = self._state.get("managed_torrents") or {}
+            for k in list(mt.keys()):
+                info = mt.get(k)
+                root_val = str(info.get("root") or "") if isinstance(info, dict) else ""
+                if root_val and os.path.normcase(str(Path(root_val).resolve())) == norm:
+                    mt.pop(k, None)
+                    changed = True
             for entry in self._state["history"].values():
                 mp = entry.get("managed_path") if isinstance(entry, dict) else None
                 if mp and os.path.normcase(str(Path(str(mp)).resolve())) == norm:
@@ -417,11 +650,13 @@ class StateStore:
                     return p
             return None
 
-    def get_history(self) -> list[dict[str, Any]]:
+    def get_history(self, limit: int | None = None) -> list[dict[str, Any]]:
         with self._lock:
             items = list(self._state["history"].values())
             items.sort(key=lambda item: float(item.get("updated_at", 0)), reverse=True)
-            return [dict(it) for it in items[:25]]
+            if limit is not None and limit > 0:
+                items = items[:limit]
+            return [dict(it) for it in items]
 
     def get_progress(self, info_hash: str) -> dict[str, Any] | None:
         with self._lock:
@@ -490,6 +725,10 @@ class StateStore:
         with self._lock:
             existing = dict(self._state["history"].get(key, {}))
             existing["info_hash"] = key
+            if not existing.get("managed_path"):
+                mt = (self._state.get("managed_torrents") or {}).get(key)
+                if isinstance(mt, dict) and mt.get("root"):
+                    existing["managed_path"] = str(mt["root"])
             if name:
                 existing["name"] = name
             if magnet_or_source:
@@ -578,8 +817,43 @@ class StateStore:
             self._save()
             return dict(existing)
 
+    def get_allowed_download_roots(self) -> list[Path]:
+        """Возвращает все известные папки загрузок (текущую, дефолтную и предыдущие)."""
+        with self._lock:
+            raw_list: list[str] = []
+            raw_list.extend(self._state.get("known_download_dirs") or [])
+            cur = self._state["settings"].get("download_dir")
+            if cur:
+                raw_list.append(str(cur))
+            raw_list.append(str(self.default_download_dir))
+            roots: list[Path] = []
+            seen: set[str] = set()
+            for raw in raw_list:
+                if not raw:
+                    continue
+                try:
+                    p = Path(raw).resolve()
+                except OSError:
+                    continue
+                norm = os.path.normcase(str(p))
+                if norm not in seen:
+                    seen.add(norm)
+                    roots.append(p)
+            return roots
+
     def get_download_dir(self) -> Path:
         with self._lock:
-            path = Path(self._state["settings"]["download_dir"])
-            path.mkdir(parents=True, exist_ok=True)
-            return path
+            raw = self._state["settings"]["download_dir"]
+            path = Path(raw)
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+                return path
+            except OSError as exc:
+                logger.warning(
+                    "Настроенная папка загрузок недоступна (%s): %s. Используется папка по умолчанию: %s",
+                    raw,
+                    exc,
+                    self.default_download_dir,
+                )
+                self.default_download_dir.mkdir(parents=True, exist_ok=True)
+                return self.default_download_dir

@@ -1,1 +1,1 @@
-# Пакет бэкенда TorrentVideoP
+# Пакет бэкенда PlayTorr

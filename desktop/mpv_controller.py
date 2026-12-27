@@ -21,7 +21,7 @@ from PySide6.QtCore import QObject, Signal
 
 from backend.smart_features import MPV_UNNAMED, lang_display_ru, skip_kind, skip_label
 
-logger = logging.getLogger("torrentvideop.mpv")
+logger = logging.getLogger("playtorr.mpv")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -132,7 +132,7 @@ class MpvController(QObject):
     def is_running(self) -> bool:
         return self._running and self._proc is not None and self._proc.poll() is None
 
-    def start(self, hwnd: int, native_osc: bool = True) -> None:
+    def start(self, hwnd: int, native_osc: bool = True, hdr_enabled: bool = False) -> None:
         if self.is_running():
             return
 
@@ -143,6 +143,7 @@ class MpvController(QObject):
 
         args = [
             str(mpv_exe),
+            "--no-config",
             "--idle=yes",
             "--force-window=yes",
             f"--wid={wid}",
@@ -155,8 +156,12 @@ class MpvController(QObject):
             "--input-media-keys=no",
             "--keep-open=always",
             "--hwdec=auto-safe",
-            "--vo=gpu",
+            "--vo=gpu-next" if hdr_enabled else "--vo=gpu",
             "--gpu-context=d3d11",
+        ]
+        if hdr_enabled:
+            args.append("--target-colorspace-hint=yes")
+        args.extend([
             "--cache=yes",
             "--demuxer-max-bytes=150MiB",
             "--demuxer-max-back-bytes=50MiB",
@@ -169,7 +174,7 @@ class MpvController(QObject):
             "--sub-pos=90",
             "--volume=100",
             f"--input-ipc-server={self._pipe_path}",
-        ]
+        ])
         if native_osc:
             osc_script = find_osc_script()
             args.append(f"--script={osc_script}")
@@ -181,7 +186,7 @@ class MpvController(QObject):
         if os.name == "nt":
             creationflags = subprocess.CREATE_NO_WINDOW
 
-        logger.info("Запуск встроенного mpv: %s (wid=%d)", mpv_exe, wid)
+        logger.info("Запуск встроенного mpv: %s (wid=%d, hdr=%s)", mpv_exe, wid, hdr_enabled)
         self._proc = subprocess.Popen(
             args,
             stdin=subprocess.DEVNULL,
@@ -196,6 +201,14 @@ class MpvController(QObject):
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
+                if hdr_enabled:
+                    logger.warning(
+                        "mpv с --vo=gpu-next завершился (код %s), выполняем откат на --vo=gpu",
+                        self._proc.returncode,
+                    )
+                    self._running = False
+                    self._proc = None
+                    return self.start(hwnd, native_osc=native_osc, hdr_enabled=False)
                 raise RuntimeError(f"mpv завершился преждевременно (код {self._proc.returncode})")
             try:
                 pipe_file = open(self._pipe_path, "r+b", buffering=0)
@@ -599,6 +612,13 @@ class MpvController(QObject):
             self._send_async(["sub-add", path, flag, title])
         else:
             self._send_async(["sub-add", path, flag])
+
+    def add_audio(self, path_or_url: str, title: str = "", select: bool = False) -> None:
+        flag = "select" if select else "auto"
+        if title:
+            self._send_async(["audio-add", path_or_url, flag, title])
+        else:
+            self._send_async(["audio-add", path_or_url, flag])
 
     def set_volume(self, volume: float) -> None:
         vol = max(0.0, min(130.0, float(volume)))

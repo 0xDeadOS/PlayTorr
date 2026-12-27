@@ -26,7 +26,85 @@ from desktop.icons import svg_icon, svg_pixmap
 
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".flv"}
 SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
+AUDIO_EXTS = {".mka", ".ac3", ".eac3", ".dts", ".flac", ".aac", ".ogg", ".opus", ".mp3", ".wav"}
+_EXTERNAL_AUDIO_DIR_HINTS = {
+    "sound", "audio", "rus", "rus sound", "voices", "voice", "dub", "озвучка", "звук", "аудио",
+}
 _NATURAL_RE = re.compile(r"(\d+)")
+
+
+def find_local_external_audio(video_path: Path) -> list[tuple[Path, str]]:
+    """Ищет внешние аудиодорожки (.mka и др.) в папке видео и соседних подпапках (Sound/, Rus Sound/ и т. д.)."""
+    from backend.torrent_manager import extract_episode_key
+
+    if not video_path:
+        return []
+    parent = video_path.parent
+    if not parent.is_dir():
+        return []
+
+    v_stem = video_path.stem.lower()
+    v_key = extract_episode_key(v_stem)
+    results: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+
+    def _scan_dir(folder: Path, prefix: str = "") -> None:
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            if entry.suffix.lower() not in AUDIO_EXTS:
+                continue
+            a_stem = entry.stem.lower()
+            matched = (
+                a_stem == v_stem
+                or a_stem.startswith(v_stem + ".")
+                or a_stem.startswith(v_stem + "_")
+                or a_stem.startswith(v_stem + "-")
+                or a_stem.startswith(v_stem + " ")
+            )
+            if not matched and v_key is not None:
+                a_key = extract_episode_key(a_stem)
+                if a_key is not None:
+                    v_s, v_e = v_key
+                    a_s, a_e = a_key
+                    if v_e == a_e and (v_s == a_s or v_s is None or a_s is None):
+                        matched = True
+            if matched:
+                norm = os.path.normcase(str(entry.resolve()))
+                if norm not in seen:
+                    seen.add(norm)
+                    label = f"{prefix} — {entry.stem}" if prefix else entry.stem
+                    results.append((entry.resolve(), label))
+
+    # 1. В той же папке, что и видео
+    _scan_dir(parent)
+
+    # 2. В подпапках (Sound/, Rus Sound/, Voices/ и до одного уровня вложенности внутри них)
+    try:
+        subdirs = [d for d in sorted(parent.iterdir(), key=lambda p: p.name.lower()) if d.is_dir()]
+    except OSError:
+        subdirs = []
+
+    for sub in subdirs:
+        sub_lower = sub.name.lower().strip()
+        is_audio_dir = (sub_lower in _EXTERNAL_AUDIO_DIR_HINTS) or any(
+            h in sub_lower for h in ("sound", "audio", "rus", "dub", "voice", "озвуч", "звук")
+        )
+        if not is_audio_dir:
+            continue
+        _scan_dir(sub, prefix=sub.name)
+        try:
+            for nested in sorted(sub.iterdir(), key=lambda p: p.name.lower()):
+                if nested.is_dir():
+                    _scan_dir(nested, prefix=f"{sub.name}/{nested.name}")
+        except OSError:
+            continue
+
+    return results
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001

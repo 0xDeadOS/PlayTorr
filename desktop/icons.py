@@ -1,4 +1,4 @@
-"""Векторные SVG-иконки для TorrentVideoP (рендеринг через QtSvg с HiDPI-масштабированием)."""
+"""Векторные SVG-иконки для PlayTorr (рендеринг через QtSvg с HiDPI-масштабированием)."""
 
 from __future__ import annotations
 

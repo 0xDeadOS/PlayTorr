@@ -23,7 +23,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("torrentvideop")
+logger = logging.getLogger("playtorr")
 
 if getattr(sys, "frozen", False):
     APP_BASE_DIR = Path(sys.executable).resolve().parent
@@ -43,6 +43,16 @@ MEDIA_CONTENT_TYPES = {
     ".m2ts": "video/mp2t",
     ".wmv": "video/x-ms-wmv",
     ".flv": "video/x-flv",
+    ".mka": "audio/x-matroska",
+    ".ac3": "audio/ac3",
+    ".eac3": "audio/eac3",
+    ".dts": "audio/vnd.dts",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
 }
 
 
@@ -83,53 +93,127 @@ def _is_strictly_inside(target: Path, parent: Path) -> bool:
         return False
 
 
-def _collect_fastresume_targets(resume_dir: Path | None) -> list[Path]:
-    """Извлекает корневые пути раздач из сохранённых .fastresume файлов."""
+_QUOTA_LOCK = threading.Lock()
+
+
+def _extract_files_from_torrent_info(ti: Any, save_path: Path) -> list[Path]:
+    """Извлекает список полных путей файлов раздачи из libtorrent torrent_info."""
+    if ti is None:
+        return []
+    try:
+        fs = ti.files()
+        num = int(fs.num_files())
+        out: list[Path] = []
+        for i in range(num):
+            rel = fs.file_path(i).replace("\\", "/")
+            if rel and rel not in (".", ".."):
+                out.append((save_path / rel).resolve())
+        return out
+    except Exception:
+        return []
+
+
+def _extract_files_from_torrent_or_resume(
+    store: StateStore,
+    resume_dir: Path | None,
+    info_hash: str,
+    save_path_hint: Path | None = None,
+) -> tuple[list[Path], Path | None]:
+    """Пытается восстановить список файлов раздачи из .fastresume или копии .torrent."""
+    ih = (info_hash or "").strip().lower()
+    if not ih or ih.startswith("local:"):
+        return [], None
+    import libtorrent as lt
+
+    if resume_dir is not None and resume_dir.is_dir():
+        resume_file = resume_dir / f"{ih}.fastresume"
+        if resume_file.is_file():
+            try:
+                params = lt.read_resume_data(resume_file.read_bytes())
+                sp = Path(str(params.save_path)).resolve() if params.save_path else save_path_hint
+                if sp is not None and params.ti is not None:
+                    files = _extract_files_from_torrent_info(params.ti, sp)
+                    if files:
+                        return files, sp
+            except Exception:
+                pass
+
+    torrent_file = store.torrents_dir / f"{ih}.torrent"
+    if torrent_file.is_file():
+        try:
+            decoded = lt.bdecode(torrent_file.read_bytes())
+            if decoded:
+                ti = lt.torrent_info(decoded)
+                sp = save_path_hint or store.get_download_dir()
+                files = _extract_files_from_torrent_info(ti, sp)
+                if files:
+                    return files, sp
+        except Exception:
+            pass
+    return [], None
+
+
+def _collect_fastresume_entries(resume_dir: Path | None) -> list[tuple[str, Path, Path, list[Path]]]:
+    """Извлекает (info_hash, root_path, save_path, file_paths) из .fastresume файлов."""
     if resume_dir is None or not resume_dir.is_dir():
         return []
     import libtorrent as lt
 
-    targets: list[Path] = []
+    entries: list[tuple[str, Path, Path, list[Path]]] = []
     for p in resume_dir.glob("*.fastresume"):
         try:
             params = lt.read_resume_data(p.read_bytes())
             save_path = Path(str(params.save_path)).resolve() if params.save_path else None
-            if not save_path:
+            if not save_path or params.ti is None:
                 continue
-            ti = params.ti
-            if ti is None:
+            files = _extract_files_from_torrent_info(params.ti, save_path)
+            if not files:
                 continue
-            fs = ti.files()
-            if fs.num_files() <= 0:
-                continue
-            first_rel = fs.file_path(0).replace("\\", "/")
+            first_rel = params.ti.files().file_path(0).replace("\\", "/")
             top = first_rel.split("/", 1)[0]
-            if top and top not in (".", ".."):
-                candidate = (save_path / top).resolve()
-                if _is_strictly_inside(candidate, save_path):
-                    targets.append(candidate)
+            if not top or top in (".", ".."):
+                continue
+            root = (save_path / top).resolve()
+            if _is_strictly_inside(root, save_path):
+                entries.append((p.stem.lower(), root, save_path, files))
         except Exception:
             continue
-    return targets
+    return entries
+
+
+def _collect_parts_files(allowed_roots: list[Path]) -> list[Path]:
+    parts: list[Path] = []
+    seen: set[str] = set()
+    for root in allowed_roots:
+        if not root.is_dir():
+            continue
+        try:
+            for entry in root.iterdir():
+                if entry.is_file() and entry.name.lower().endswith(".parts"):
+                    res = entry.resolve()
+                    norm = os.path.normcase(str(res))
+                    if norm not in seen:
+                        seen.add(norm)
+                        parts.append(res)
+        except OSError:
+            continue
+    return parts
 
 
 def _collect_managed_cache_targets(store: StateStore, resume_dir: Path | None = None) -> list[Path]:
-    """Собирает только те файлы/папки, которые принадлежат самому TorrentVideoP."""
-    dl_dir = store.get_download_dir().resolve()
+    """Собирает только те файлы/папки, которые принадлежат самому PlayTorr."""
+    allowed_roots = store.get_allowed_download_roots()
     candidates: list[Path] = []
+    for info in store.get_all_managed_torrents().values():
+        if info.get("files"):
+            candidates.extend(Path(f) for f in info["files"])
+        elif info.get("root"):
+            candidates.append(Path(info["root"]))
     candidates.extend(store.get_managed_downloads())
-    candidates.extend(_collect_fastresume_targets(resume_dir))
+    for _ih, root, _sp, files in _collect_fastresume_entries(resume_dir):
+        candidates.extend(files if files else [root])
+    candidates.extend(_collect_parts_files(allowed_roots))
 
-    # Служебные .parts-файлы libtorrent внутри текущей папки загрузок
-    if dl_dir.is_dir():
-        try:
-            for entry in dl_dir.iterdir():
-                if entry.is_file() and entry.name.lower().endswith(".parts"):
-                    candidates.append(entry.resolve())
-        except OSError:
-            pass
-
-    allowed_roots = [dl_dir, store.default_download_dir.resolve()]
     unique: list[Path] = []
     seen: set[str] = set()
     for cand in candidates:
@@ -137,9 +221,7 @@ def _collect_managed_cache_targets(store: StateStore, resume_dir: Path | None = 
             res = cand.resolve()
         except OSError:
             continue
-        if res.name.lower().endswith(".parts") and _is_strictly_inside(res, dl_dir):
-            pass
-        elif not any(_is_strictly_inside(res, root) for root in allowed_roots):
+        if not any(_is_strictly_inside(res, root) for root in allowed_roots):
             continue
         key = os.path.normcase(str(res))
         if key not in seen:
@@ -148,16 +230,182 @@ def _collect_managed_cache_targets(store: StateStore, resume_dir: Path | None = 
     return unique
 
 
-def get_managed_cache_size(store: StateStore, resume_dir: Path | None = None) -> int:
-    """Возвращает суммарный размер только управляемых кэш-файлов плеера."""
+def _sum_existing_files(files: list[Path], allowed_roots: list[Path]) -> int:
     total = 0
-    for target in _collect_managed_cache_targets(store, resume_dir=resume_dir):
-        total += _get_path_size(target)
+    seen: set[str] = set()
+    for f in files:
+        try:
+            res = f.resolve()
+        except OSError:
+            continue
+        if not any(_is_strictly_inside(res, root) for root in allowed_roots):
+            continue
+        key = os.path.normcase(str(res))
+        if key in seen or not res.is_file():
+            continue
+        seen.add(key)
+        try:
+            total += int(res.stat().st_size)
+        except OSError:
+            continue
     return total
 
 
+def get_managed_cache_size(store: StateStore, resume_dir: Path | None = None) -> int:
+    """Возвращает суммарный размер только управляемых файлов раздач плеера (без чужих файлов)."""
+    allowed_roots = store.get_allowed_download_roots()
+    counted_files: list[Path] = []
+    covered_roots: set[str] = set()
+
+    for ih, info in store.get_all_managed_torrents().items():
+        root_str = info.get("root") or ""
+        save_str = info.get("save_path") or ""
+        files = [Path(f) for f in (info.get("files") or [])]
+        if not files:
+            save_hint = Path(save_str) if save_str else (Path(root_str).parent if root_str else None)
+            recovered, _sp = _extract_files_from_torrent_or_resume(store, resume_dir, ih, save_hint)
+            files = recovered
+        if files:
+            counted_files.extend(files)
+            if root_str:
+                try:
+                    covered_roots.add(os.path.normcase(str(Path(root_str).resolve())))
+                except OSError:
+                    pass
+        elif root_str:
+            p = Path(root_str)
+            if p.is_file():
+                counted_files.append(p)
+
+    for _ih, root, _sp, files in _collect_fastresume_entries(resume_dir):
+        counted_files.extend(files)
+        try:
+            covered_roots.add(os.path.normcase(str(root.resolve())))
+        except OSError:
+            pass
+
+    counted_files.extend(_collect_parts_files(allowed_roots))
+
+    # Для старых записей managed_downloads без записи в managed_torrents учитываем только файлы
+    for target in store.get_managed_downloads():
+        try:
+            res = target.resolve()
+        except OSError:
+            continue
+        norm = os.path.normcase(str(res))
+        if norm in covered_roots:
+            continue
+        if res.is_file():
+            counted_files.append(res)
+
+    return _sum_existing_files(counted_files, allowed_roots)
+
+
+def delete_managed_files(files: list[Path], root: Path | None, allowed_roots: list[Path]) -> int:
+    """Безопасно удаляет только перечисленные файлы торрента и затем пустые папки."""
+    freed = 0
+    candidate_dirs: set[Path] = set()
+    root_res: Path | None = None
+    if root is not None:
+        try:
+            root_res = root.resolve()
+        except OSError:
+            root_res = None
+
+    for f in files:
+        try:
+            res = f.resolve()
+        except OSError:
+            continue
+        if not any(_is_strictly_inside(res, ar) for ar in allowed_roots):
+            logger.warning("Пропущено небезопасное удаление файла вне папок загрузок: %s", res)
+            continue
+        if not res.exists() or not res.is_file():
+            continue
+        try:
+            sz = int(res.stat().st_size)
+            res.unlink(missing_ok=True)
+            freed += sz
+        except OSError:
+            continue
+        # Собираем родительские директории до корня раздачи для удаления только если они пусты
+        parent = res.parent
+        while any(_is_strictly_inside(parent, ar) for ar in allowed_roots):
+            candidate_dirs.add(parent)
+            if root_res is not None and os.path.normcase(str(parent)) == os.path.normcase(str(root_res)):
+                break
+            if parent.parent == parent:
+                break
+            parent = parent.parent
+
+    if root_res is not None and root_res.is_dir() and any(_is_strictly_inside(root_res, ar) for ar in allowed_roots):
+        candidate_dirs.add(root_res)
+
+    # Удаляем директории снизу вверх, ТОЛЬКО если они пустые (чужие файлы пользователя не трогаем)
+    for d in sorted(candidate_dirs, key=lambda p: len(p.parts), reverse=True):
+        try:
+            if d.is_dir():
+                d.rmdir()
+        except OSError:
+            # Папка не пуста (есть чужие файлы) или занята — оставляем её
+            continue
+
+    return freed
+
+
+def delete_managed_torrent(
+    store: StateStore,
+    info_hash: str,
+    resume_dir: Path | None = None,
+) -> int:
+    """Безопасно удаляет файлы конкретной раздачи (без удаления чужих файлов в той же папке)."""
+    ih = (info_hash or "").strip().lower()
+    if not ih or ih.startswith("local:"):
+        return 0
+    allowed_roots = store.get_allowed_download_roots()
+    mt = store.get_managed_torrent(ih)
+    root_path: Path | None = Path(mt["root"]) if (mt and mt.get("root")) else None
+    save_hint: Path | None = Path(mt["save_path"]) if (mt and mt.get("save_path")) else (root_path.parent if root_path else None)
+    files: list[Path] = [Path(f) for f in (mt.get("files") or [])] if mt else []
+
+    if not files:
+        recovered, recovered_sp = _extract_files_from_torrent_or_resume(store, resume_dir, ih, save_hint)
+        if recovered:
+            files = recovered
+            if save_hint is None:
+                save_hint = recovered_sp
+
+    freed = 0
+    if files:
+        freed = delete_managed_files(files, root_path, allowed_roots)
+    elif root_path is not None:
+        try:
+            res = root_path.resolve()
+            if any(_is_strictly_inside(res, ar) for ar in allowed_roots):
+                if res.is_file():
+                    freed = _get_path_size(res)
+                    res.unlink(missing_ok=True)
+                elif res.is_dir():
+                    logger.warning(
+                        "Список файлов раздачи %s неизвестен; пропуск rmtree для защиты пользовательских файлов: %s",
+                        ih,
+                        res,
+                    )
+                    try:
+                        res.rmdir()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    store.remove_managed_torrent(ih)
+    if resume_dir is not None:
+        (resume_dir / f"{ih}.fastresume").unlink(missing_ok=True)
+    return freed
+
+
 def delete_managed_path(target: Path, allowed_roots: list[Path]) -> int:
-    """Безопасно удаляет один управляемый файл или папку раздачи."""
+    """Безопасно удаляет один управляемый файл (или пустую папку). Не удаляет непустые директории вслепую."""
     try:
         res = target.resolve()
     except OSError:
@@ -167,24 +415,47 @@ def delete_managed_path(target: Path, allowed_roots: list[Path]) -> int:
     if not any(_is_strictly_inside(res, root) for root in allowed_roots):
         logger.warning("Пропущено небезопасное удаление вне папки загрузок: %s", res)
         return 0
-    freed = _get_path_size(res)
     try:
-        if res.is_dir():
-            shutil.rmtree(res, ignore_errors=True)
-        else:
+        if res.is_file():
+            freed = _get_path_size(res)
             res.unlink(missing_ok=True)
+            return freed
+        if res.is_dir():
+            logger.warning(
+                "Пропущено рекурсивное удаление каталога без списка файлов торрента: %s",
+                res,
+            )
+            try:
+                res.rmdir()
+            except OSError:
+                pass
+            return 0
     except OSError:
         return 0
-    return freed
+    return 0
 
 
 def clear_managed_cache(store: StateStore, tm: TorrentManager) -> int:
     """Удаляет только кэш раздач плеера, не затрагивая посторонние файлы пользователя."""
-    targets = _collect_managed_cache_targets(store, resume_dir=tm.resume_dir)
-    allowed_roots = [store.get_download_dir().resolve(), store.default_download_dir.resolve()]
+    allowed_roots = store.get_allowed_download_roots()
     freed = 0
-    for target in targets:
+
+    # 1. Удаляем все зарегистрированные в managed_torrents раздачи строго по списку файлов
+    for ih in list(store.get_all_managed_torrents().keys()):
+        freed += delete_managed_torrent(store, ih, resume_dir=tm.resume_dir)
+
+    # 2. Удаляем раздачи, известные только по .fastresume
+    for ih, root, _sp, files in _collect_fastresume_entries(tm.resume_dir):
+        freed += delete_managed_files(files, root, allowed_roots)
+
+    # 3. Удаляем оставшиеся старые пути (файлы и пустые папки)
+    for target in store.get_managed_downloads():
         freed += delete_managed_path(target, allowed_roots)
+
+    # 4. Удаляем служебные .parts-файлы libtorrent
+    for part_file in _collect_parts_files(allowed_roots):
+        freed += delete_managed_path(part_file, allowed_roots)
+
     store.clear_managed_downloads()
     tm.clear_resume_data()
     return freed
@@ -197,75 +468,87 @@ def enforce_cache_quota(
     quota_bytes_override: int | None = None,
 ) -> int:
     """LRU-автоочистка старых неактивных раздач при превышении дисковой квоты (история сохраняется)."""
-    if quota_bytes_override is not None:
-        quota_bytes = int(quota_bytes_override)
-    else:
-        quota_gb = int(store.get_settings().get("cache_quota_gb", 0) or 0)
-        quota_bytes = quota_gb * (1024 ** 3)
-    if quota_bytes <= 0:
+    if not _QUOTA_LOCK.acquire(blocking=False):
         return 0
+    try:
+        if quota_bytes_override is not None:
+            quota_bytes = int(quota_bytes_override)
+        else:
+            quota_gb = int(store.get_settings().get("cache_quota_gb", 0) or 0)
+            quota_bytes = quota_gb * (1024 ** 3)
+        if quota_bytes <= 0:
+            return 0
 
-    dl_dir = store.get_download_dir().resolve()
-    allowed_roots = [dl_dir, store.default_download_dir.resolve()]
-    active_ih = (active_info_hash or "").strip().lower()
+        allowed_roots = store.get_allowed_download_roots()
+        active_ih = (active_info_hash or "").strip().lower()
 
-    path_to_meta: dict[str, tuple[str, float]] = {}
-    for item in store.get_history():
-        mp = item.get("managed_path")
-        if not mp:
-            continue
-        try:
-            norm = os.path.normcase(str(Path(str(mp)).resolve()))
-        except OSError:
-            continue
-        path_to_meta[norm] = (
-            str(item.get("info_hash") or "").lower(),
-            float(item.get("updated_at") or 0.0),
-        )
+        hist_updated: dict[str, float] = {}
+        for item in store.get_history():
+            ih_h = str(item.get("info_hash") or "").lower()
+            if ih_h:
+                hist_updated[ih_h] = float(item.get("updated_at") or 0.0)
 
-    items: list[tuple[float, str, Path, int]] = []
-    total_size = 0
-    for target in store.get_managed_downloads():
-        try:
-            res = target.resolve()
-        except OSError:
-            continue
-        if not res.exists():
-            store.remove_managed_download(res)
-            continue
-        if not any(_is_strictly_inside(res, root) for root in allowed_roots):
-            continue
-        sz = _get_path_size(res)
-        total_size += sz
-        norm = os.path.normcase(str(res))
-        ih, updated_at = path_to_meta.get(norm, ("", 0.0))
-        if updated_at <= 0.0:
-            try:
-                updated_at = float(res.stat().st_mtime)
-            except OSError:
-                updated_at = 0.0
-        items.append((updated_at, ih, res, sz))
+        items: list[tuple[float, str, Path | None, list[Path], int]] = []
+        total_size = 0
+        seen_hashes: set[str] = set()
 
-    if total_size <= quota_bytes:
-        return 0
+        for ih, info in store.get_all_managed_torrents().items():
+            seen_hashes.add(ih.lower())
+            root_str = info.get("root") or ""
+            save_str = info.get("save_path") or ""
+            root_p = Path(root_str) if root_str else None
+            files = [Path(f) for f in (info.get("files") or [])]
+            if not files:
+                save_hint = Path(save_str) if save_str else (root_p.parent if root_p else None)
+                recovered, _sp = _extract_files_from_torrent_or_resume(store, resume_dir, ih, save_hint)
+                files = recovered
 
-    # Самые старые неактивные раздачи удаляются первыми
-    items.sort(key=lambda x: x[0])
-    freed_total = 0
-    for _ts, ih, res, sz in items:
+            if files:
+                sz = _sum_existing_files(files, allowed_roots)
+                existing_files = [f for f in files if f.exists()]
+                if not existing_files and (root_p is None or not root_p.exists()):
+                    store.remove_managed_torrent(ih)
+                    continue
+            elif root_p is not None and root_p.exists() and root_p.is_file():
+                if not any(_is_strictly_inside(root_p.resolve(), ar) for ar in allowed_roots):
+                    continue
+                sz = _get_path_size(root_p)
+                existing_files = [root_p]
+            else:
+                if root_p is not None and not root_p.exists():
+                    store.remove_managed_torrent(ih)
+                continue
+
+            total_size += sz
+            updated_at = hist_updated.get(ih.lower(), 0.0)
+            if updated_at <= 0.0:
+                mtimes: list[float] = []
+                for f in existing_files:
+                    try:
+                        mtimes.append(float(f.stat().st_mtime))
+                    except OSError:
+                        continue
+                updated_at = max(mtimes) if mtimes else 0.0
+            items.append((updated_at, ih.lower(), root_p, files, sz))
+
         if total_size <= quota_bytes:
-            break
-        if active_ih and ih == active_ih:
-            continue
-        freed = delete_managed_path(res, allowed_roots)
-        if freed > 0 or not res.exists():
-            store.remove_managed_download(res)
-            if resume_dir is not None and ih and not ih.startswith("local:"):
-                (resume_dir / f"{ih}.fastresume").unlink(missing_ok=True)
+            return 0
+
+        # Самые старые неактивные раздачи удаляются первыми
+        items.sort(key=lambda x: x[0])
+        freed_total = 0
+        for _ts, ih, _root_p, _files, sz in items:
+            if total_size <= quota_bytes:
+                break
+            if active_ih and ih == active_ih:
+                continue
+            freed = delete_managed_torrent(store, ih, resume_dir=resume_dir)
             total_size = max(0, total_size - (freed or sz))
             freed_total += freed or sz
-            logger.info("LRU-квота кэша: удалена старая раздача %s (освобождено %d байт)", res, freed or sz)
-    return freed_total
+            logger.info("LRU-квота кэша: удалена старая раздача %s (освобождено %d байт)", ih, freed or sz)
+        return freed_total
+    finally:
+        _QUOTA_LOCK.release()
 
 
 def _parse_range_header(range_header: str, file_size: int) -> tuple[int, int] | None:
@@ -301,8 +584,7 @@ def create_app(
     store = StateStore(PROJECT_ROOT, data_dir=data_dir, download_dir=download_dir)
     settings = store.get_settings()
 
-    def _on_download_path(ih: str, p: Path) -> None:
-        store.register_managed_download(p, info_hash=ih)
+    def _schedule_quota_check(ih: str | None) -> None:
         if int(store.get_settings().get("cache_quota_gb", 0) or 0) > 0:
             threading.Thread(
                 target=enforce_cache_quota,
@@ -311,15 +593,30 @@ def create_app(
                 daemon=True,
             ).start()
 
+    def _on_download_path(
+        ih: str,
+        p: Path,
+        files: list[Path] | None = None,
+        save_path: Path | None = None,
+    ) -> None:
+        store.register_managed_download(p, info_hash=ih, files=files, save_path=save_path)
+        _schedule_quota_check(ih)
+
     tm = TorrentManager(
         store.get_download_dir(),
         resume_dir=store.data_dir / "resume",
         on_download_path=_on_download_path,
+        on_quota_tick=_schedule_quota_check,
     )
     tm.set_seeding_enabled(bool(settings.get("seeding_enabled", False)))
     tm.set_speed_limits(
         int(settings.get("download_limit_kbps", 0) or 0),
         int(settings.get("upload_limit_kbps", 0) or 0),
+    )
+    tm.set_network_settings(
+        interface=str(settings.get("network_interface", "") or ""),
+        listen_port=int(settings.get("listen_port", 6881) or 6881),
+        encryption_mode=str(settings.get("encryption_mode", "enabled") or "enabled"),
     )
 
     app = web.Application(client_max_size=64 * 1024 * 1024)

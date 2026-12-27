@@ -68,7 +68,7 @@ def _stop_running_dist_processes() -> None:
 
 
 def run_pyinstaller() -> Path:
-    spec_path = PROJECT_ROOT / "TorrentVideoP.spec"
+    spec_path = PROJECT_ROOT / "PlayTorr.spec"
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
