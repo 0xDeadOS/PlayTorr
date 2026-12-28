@@ -648,8 +648,14 @@ class MpvController(QObject):
     def is_loudnorm_enabled(self) -> bool:
         return self._loudnorm_enabled
 
-    def screenshot_to_file(self, path: str) -> None:
+    def screenshot_to_file(self, path: str, wait: bool = False, timeout: float = 1.5) -> bool:
+        if wait:
+            if not self._running or not self._pipe_file:
+                return False
+            self._request(["screenshot-to-file", str(path), "video"], timeout=timeout)
+            return Path(path).is_file()
         self._send_async(["screenshot-to-file", str(path), "video"])
+        return True
 
     def send_osc_state(self, payload: dict[str, Any]) -> None:
         """Передаёт актуальное состояние плеера/торрента в desktop/mpv_osc.lua."""

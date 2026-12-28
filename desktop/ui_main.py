@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCursor,
     QDragEnterEvent,
@@ -27,6 +27,9 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QDialog,
     QFileDialog,
@@ -64,6 +67,7 @@ from backend.state_store import (
     is_position_completed,
     local_history_key,
 )
+from backend.titles import format_episode_label, pretty_title
 from backend.torrent_manager import (
     extract_info_hash_from_magnet,
     extract_info_hash_from_torrent_bytes,
@@ -76,16 +80,20 @@ from desktop.thumbnail_service import ThumbnailService
 from desktop.start_view import (
     SUB_EXTS,
     VIDEO_EXTS,
+    ActiveSessionCard,
     ContinueCard,
     ElidedLabel,
     HistoryItemWidget,
+    ShutdownDialog,
     _enable_windows_dark_titlebar,
     _natural_sort_key,
     _path_size_bytes,
     _reveal_in_explorer,
     _set_prevent_sleep,
     format_bytes,
+    format_magnet_wait_state,
     format_time,
+    poster_path_for_key,
 )
 from desktop.styles import APP_QSS, MENU_QSS
 
@@ -126,6 +134,8 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
     externalSkipReady = Signal(str, list)  # source_key, chapters
     subtitleDownloaded = Signal(str, str, str)  # expected_source_key, file_path, title
     torrentUrlFetched = Signal(int, object, str)  # req_id, tmp_path | None, error
+    footerCacheSizeReady = Signal(int, object)  # req_id, size_bytes (object для > 2 ГБ)
+    _shutdownFinished = Signal()
 
     def __init__(self, backend: EmbeddedBackendServer, startup_target: str | None = None) -> None:
         super().__init__()
@@ -171,6 +181,12 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self._disk_size_cache: dict[str, tuple[float, int]] = {}
         self._continue_entry_data: dict[str, Any] | None = None
         self._continue_episodes_folder = ""
+        self._last_poster_capture_at: float = 0.0
+        self._last_poster_capture_key: str = ""
+        self._footer_cache_req_id = 0
+        self._footer_cache_bytes: int | None = None
+        self._shutting_down = False
+        self._shutdown_dialog: ShutdownDialog | None = None
 
         icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.ico"
         if icon_path.is_file():
@@ -186,6 +202,7 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self._info_hash: str | None = None
         self._active_episode_index: int | None = None
         self._active_file_index: int | None = None
+        self._active_file_progress: float | None = None
         self._last_loaded_key = ""
         self._episodes: list[dict[str, Any]] = []
         self._chapters: list[dict[str, Any]] = []
@@ -262,6 +279,7 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self._startup_target = startup_target
         self._mpv_started = False
         self._refresh_history()
+        self._refresh_start_footer()
 
     def _build_start_view(self) -> None:
         page = QWidget()
@@ -344,40 +362,11 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
 
         layout.addWidget(card)
 
-        # Баннер активной сессии при возврате на Главную
-        self.active_session_card = QFrame()
-        self.active_session_card.setObjectName("sectionCard")
-        as_l = QHBoxLayout(self.active_session_card)
-        as_l.setContentsMargins(14, 10, 14, 10)
-        as_l.setSpacing(10)
-        as_txt = QVBoxLayout()
-        as_txt.setSpacing(3)
-        self.lbl_active_title = ElidedLabel("Активная сессия", elide_mode=Qt.TextElideMode.ElideMiddle)
-        self.lbl_active_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #f2f4f8; border: none; background: transparent;")
-        self.lbl_active_meta = QLabel("")
-        self.lbl_active_meta.setStyleSheet("font-size: 11px; color: #38bdf8; border: none; background: transparent;")
-        self.active_session_prog = QProgressBar()
-        self.active_session_prog.setObjectName("cardProg")
-        self.active_session_prog.setRange(0, 100)
-        self.active_session_prog.setTextVisible(False)
-        self.active_session_prog.setFixedHeight(4)
-        self.active_session_prog.hide()
-        as_txt.addWidget(self.lbl_active_title)
-        as_txt.addWidget(self.lbl_active_meta)
-        as_txt.addWidget(self.active_session_prog)
-        btn_resume_session = QPushButton("Вернуться")
-        btn_resume_session.setObjectName("primaryBtn")
-        btn_resume_session.setMinimumHeight(32)
-        btn_resume_session.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_resume_session.clicked.connect(self._return_to_active_session)
-        btn_stop_session = QPushButton("Остановить")
-        btn_stop_session.setObjectName("dangerBtn")
-        btn_stop_session.setMinimumHeight(32)
-        btn_stop_session.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_stop_session.clicked.connect(self._stop_active_session)
-        as_l.addLayout(as_txt, 1)
-        as_l.addWidget(btn_resume_session)
-        as_l.addWidget(btn_stop_session)
+        # Баннер активной сессии при возврате на Главную (в едином стиле с ContinueCard)
+        self.active_session_card = ActiveSessionCard(
+            on_resume=self._return_to_active_session,
+            on_stop=self._stop_active_session,
+        )
         self.active_session_card.hide()
         layout.addWidget(self.active_session_card)
 
@@ -393,19 +382,27 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self.lbl_magnet_wait_title.setStyleSheet(
             "font-size: 13px; font-weight: 600; color: #f2f4f8; border: none; background: transparent;"
         )
-        self.lbl_magnet_wait_meta = QLabel("Поиск пиров…")
+        self.lbl_magnet_wait_meta = QLabel("Ищем пиров")
         self.lbl_magnet_wait_meta.setStyleSheet(
-            "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
+            "font-size: 11px; color: #5ab0ff; border: none; background: transparent;"
         )
+        self.lbl_magnet_wait_hint = QLabel("")
+        self.lbl_magnet_wait_hint.setWordWrap(True)
+        self.lbl_magnet_wait_hint.setStyleSheet(
+            "font-size: 11px; color: #fbbf24; border: none; background: transparent;"
+        )
+        self.lbl_magnet_wait_hint.hide()
         mw_txt.addWidget(self.lbl_magnet_wait_title)
         mw_txt.addWidget(self.lbl_magnet_wait_meta)
+        mw_txt.addWidget(self.lbl_magnet_wait_hint)
         btn_cancel_mw = QPushButton("Отмена")
         btn_cancel_mw.setObjectName("dangerBtn")
         btn_cancel_mw.setMinimumHeight(32)
         btn_cancel_mw.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cancel_mw.clicked.connect(lambda: self._cancel_pending_magnet_pick(stop_torrent=True))
+        self.btn_cancel_magnet_wait = btn_cancel_mw
         mw_l.addLayout(mw_txt, 1)
-        mw_l.addWidget(btn_cancel_mw)
+        mw_l.addWidget(btn_cancel_mw, 0, Qt.AlignmentFlag.AlignVCenter)
         self.magnet_wait_card.hide()
         layout.addWidget(self.magnet_wait_card)
 
@@ -437,7 +434,7 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         hist_hdr.addStretch()
         hs_l.addLayout(hist_hdr)
 
-        # Поиск и фильтры истории (показываются при >= 5 записях или активном фильтре)
+        # Поиск и фильтры истории (показываются при >= 10 записях или активном фильтре)
         self.history_filter_bar = QWidget()
         hfb_l = QVBoxLayout(self.history_filter_bar)
         hfb_l.setContentsMargins(0, 0, 0, 2)
@@ -494,34 +491,42 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
 
         layout.addWidget(self.history_section, 1)
 
-        # Заглушка пустой истории
+        # Крупная зона перетаскивания при пустой истории
         self.history_empty_card = QFrame()
-        self.history_empty_card.setObjectName("sectionCard")
+        self.history_empty_card.setObjectName("emptyDropZone")
+        self.history_empty_card.setMinimumHeight(160)
+        self.history_empty_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         he_l = QVBoxLayout(self.history_empty_card)
-        he_l.setContentsMargins(24, 28, 24, 28)
-        he_l.setSpacing(8)
+        he_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        he_l.setContentsMargins(28, 32, 28, 32)
+        he_l.setSpacing(10)
         he_ico = QLabel()
         he_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        he_ico.setPixmap(svg_pixmap("folder_video", size=34, color="#64748b"))
+        he_ico.setPixmap(svg_pixmap("folder_video", size=44, color="#5ab0ff"))
         he_ico.setStyleSheet("border: none; background: transparent;")
-        he_title = QLabel("История просмотров пока пуста")
-        he_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        he_title.setStyleSheet("font-size: 14px; font-weight: 600; color: #e2e8f0; border: none; background: transparent;")
-        he_sub = QLabel(
-            "Вставьте magnet-ссылку, откройте .torrent или перетащите видеофайл —\n"
-            "здесь появятся ваши недавние просмотры."
+        self.lbl_empty_title = QLabel("Перетащите сюда magnet, .torrent или видео")
+        self.lbl_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_empty_title.setWordWrap(True)
+        self.lbl_empty_title.setStyleSheet(
+            "font-size: 16px; font-weight: 600; color: #f2f4f8; border: none; background: transparent;"
         )
-        he_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        he_sub.setStyleSheet("font-size: 12px; color: #8f96a3; border: none; background: transparent;")
+        self.lbl_empty_sub = QLabel(
+            "Или вставьте ссылку в поле выше — недавние просмотры появятся здесь"
+        )
+        self.lbl_empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_empty_sub.setWordWrap(True)
+        self.lbl_empty_sub.setStyleSheet(
+            "font-size: 12px; color: #a4abb8; border: none; background: transparent;"
+        )
         he_l.addWidget(he_ico)
-        he_l.addWidget(he_title)
-        he_l.addWidget(he_sub)
+        he_l.addWidget(self.lbl_empty_title)
+        he_l.addWidget(self.lbl_empty_sub)
         self.history_empty_card.hide()
-        layout.addWidget(self.history_empty_card, 0)
+        layout.addWidget(self.history_empty_card, 1)
 
         layout.addStretch(0)
 
-        # Футер стартового экрана: папка загрузок + свободное место
+        # Футер стартового экрана: кэш + свободное место + раздача/интерфейс
         self.start_footer = QFrame()
         self.start_footer.setStyleSheet(
             "QFrame { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08);"
@@ -530,25 +535,21 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         sf_l = QHBoxLayout(self.start_footer)
         sf_l.setContentsMargins(12, 8, 10, 8)
         sf_l.setSpacing(10)
-        sf_ico = QLabel()
-        sf_ico.setPixmap(svg_pixmap("folder_open", size=14, color="#8f96a3"))
-        sf_ico.setStyleSheet("border: none; background: transparent;")
-        self.lbl_footer_dir = ElidedLabel("", elide_mode=Qt.TextElideMode.ElideMiddle)
-        self.lbl_footer_dir.setStyleSheet("font-size: 11px; color: #94a3b8; border: none; background: transparent;")
-        self.lbl_footer_free = QLabel("")
-        self.lbl_footer_free.setStyleSheet("font-size: 11px; font-weight: 600; color: #cbd5e1; border: none; background: transparent;")
-        btn_open_dl = QPushButton("Открыть папку")
-        btn_open_dl.setMinimumHeight(28)
-        btn_open_dl.setIcon(svg_icon("folder_open", size=13, color="#cbd5e1", active_color="#ffffff"))
-        btn_open_dl.setIconSize(QSize(13, 13))
-        btn_open_dl.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open_dl.clicked.connect(self._open_download_dir)
-        sf_l.addWidget(sf_ico)
-        sf_l.addWidget(self.lbl_footer_dir, 1)
-        sf_l.addWidget(self.lbl_footer_free)
-        sf_l.addWidget(btn_open_dl)
+        self.lbl_footer_cache = ElidedLabel("Кэш: …", elide_mode=Qt.TextElideMode.ElideRight)
+        self.lbl_footer_cache.setStyleSheet("font-size: 11px; color: #a4abb8; border: none; background: transparent;")
+        self.lbl_footer_net = ElidedLabel("", elide_mode=Qt.TextElideMode.ElideRight)
+        self.lbl_footer_net.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_footer_net.setStyleSheet("font-size: 11px; color: #a4abb8; border: none; background: transparent;")
+        self.btn_open_dl = QPushButton("Открыть папку")
+        self.btn_open_dl.setMinimumHeight(28)
+        self.btn_open_dl.setIcon(svg_icon("folder_open", size=13, color="#cbd5e1", active_color="#ffffff"))
+        self.btn_open_dl.setIconSize(QSize(13, 13))
+        self.btn_open_dl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_dl.clicked.connect(self._open_download_dir)
+        sf_l.addWidget(self.lbl_footer_cache, 1)
+        sf_l.addWidget(self.lbl_footer_net, 1)
+        sf_l.addWidget(self.btn_open_dl)
         layout.addWidget(self.start_footer)
-        self._refresh_start_footer()
 
         center_row = QHBoxLayout()
         center_row.addStretch(1)
@@ -628,6 +629,7 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self.externalSkipReady.connect(self._apply_external_skip_segments)
         self.subtitleDownloaded.connect(self._on_subtitle_downloaded)
         self.torrentUrlFetched.connect(self._on_torrent_url_fetched)
+        self.footerCacheSizeReady.connect(self._on_footer_cache_size_ready)
 
     def _on_thumbnail_ready(self, source_key: str, bucket_sec: int, image_path: str) -> None:
         if source_key != self._source_key or bucket_sec != self._thumb_hover_bucket:
@@ -719,6 +721,7 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self._local_path = None
         self._active_episode_index = None
         self._active_file_index = None
+        self._active_file_progress = None
         self._last_loaded_key = ""
         self._episodes = []
         self._chapters = []
@@ -734,6 +737,8 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self._pending_resume_sec = None
         self._resume_fallback_tried = False
         self._episode_completed = False
+        self._last_poster_capture_at = 0.0
+        self._last_poster_capture_key = ""
         self._attached_torrent_subs.clear()
         self.undo_stack.clear()
         self._hide_resume_banner()
@@ -747,6 +752,7 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         self.mpv.send_osc_command("show")
 
     def go_home(self) -> None:
+        self._capture_poster_frame(force=True, wait=True, timeout=0.8)
         self._save_progress()
         try:
             self.backend.call_sync(self.backend.torrent.request_resume_save, flush=True)
@@ -781,69 +787,109 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
             state = st.get("state")
             err = st.get("error")
             if state not in ("idle", None):
-                self.lbl_active_title.setText(st.get("name") or "Magnet-раздача")
+                raw_name = str(st.get("name") or "Magnet-раздача")
+                display_title, season, episode = pretty_title(raw_name)
+                ep_name = ""
+                active_fi = self._active_file_index if self._active_file_index is not None else st.get("active_file_index")
+                episodes_src = self._episodes or st.get("episodes") or []
+                if active_fi is not None:
+                    for ep in episodes_src:
+                        if ep.get("file_index") == active_fi:
+                            ep_name = str(ep.get("name") or "")
+                            break
+                if ep_name:
+                    ep_clean, ep_season, ep_episode = pretty_title(ep_name)
+                    if ep_season is not None or ep_episode is not None:
+                        ep_label = format_episode_label(ep_season, ep_episode)
+                    else:
+                        ep_label = ep_clean
+                else:
+                    ep_label = format_episode_label(season, episode)
+                tooltip_title = f"{raw_name}\n{ep_name}" if (ep_name and ep_name != raw_name) else raw_name
+
                 pct = int(round((st.get("file_progress") or 0) * 100))
                 peers = st.get("num_peers", 0)
                 seeds = st.get("num_seeds", 0)
+                pos_v = float(self.mpv.position or 0.0)
+                dur_v = float(self.mpv.duration or 0.0)
+                if dur_v > 0:
+                    progress_pct = int(round(max(0.0, min(1.0, pos_v / dur_v)) * 100))
+                    time_text = f"{format_time(pos_v)} из {format_time(dur_v)}"
+                    show_progress = True
+                else:
+                    progress_pct = pct
+                    time_text = format_time(pos_v) if pos_v >= 5.0 else ""
+                    show_progress = pct > 0
+                resume_btn_text = f"Вернуться к {format_time(pos_v)}" if pos_v >= 5.0 else "Вернуться"
+
                 if state == "error" or err:
-                    self.lbl_active_meta.setStyleSheet(
-                        "font-size: 11px; color: #fb7185; border: none; background: transparent;"
-                    )
-                    self.lbl_active_meta.setText(f"Ошибка раздачи: {err or 'неизвестная ошибка'}")
-                    self.active_session_prog.hide()
+                    meta_color = "#fb7185"
+                    meta_text = f"Ошибка раздачи: {err or 'неизвестная ошибка'}"
                 elif state == "metadata":
-                    self.lbl_active_meta.setStyleSheet(
-                        "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
-                    )
-                    self.lbl_active_meta.setText(f"Получение метаданных…  •  Пиры: {peers} / Сиды: {seeds}")
-                    self.active_session_prog.hide()
+                    meta_color = "#5ab0ff"
+                    meta_text = f"Получение метаданных… · Пиры: {peers} / Сиды: {seeds}"
                 elif state == "seeding":
-                    self.lbl_active_meta.setStyleSheet(
-                        "font-size: 11px; color: #34d399; border: none; background: transparent;"
-                    )
+                    meta_color = "#7ee2b0"
                     up_spd = format_bytes(st.get("upload_rate", 0))
                     seeding_on = bool(self.backend.store.get_settings().get("seeding_enabled", False))
-                    meta = (
-                        f"Загружено 100%  •  Раздача ↑ {up_spd}/с  •  Пиры: {peers}"
+                    meta_text = (
+                        f"Загружено 100% · Раздача ↑ {up_spd}/с · Пиры: {peers}"
                         if seeding_on
-                        else "Загружено 100%  •  Готово к просмотру"
+                        else "Загружено 100% · Готово к просмотру"
                     )
-                    self.lbl_active_meta.setText(meta)
-                    self.active_session_prog.setValue(100)
-                    self.active_session_prog.show()
                 else:
-                    self.lbl_active_meta.setStyleSheet(
-                        "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
-                    )
+                    meta_color = "#5ab0ff"
                     spd = format_bytes(st.get("download_rate", 0))
-                    self.lbl_active_meta.setText(f"Торрент  •  Загружено {pct}%  •  ↓ {spd}/с  •  Пиры: {peers}")
-                    self.active_session_prog.setValue(max(2, pct) if pct > 0 else 0)
-                    self.active_session_prog.setVisible(pct > 0)
+                    meta_text = f"Загружено {pct}% · ↓ {spd}/с · Пиры: {peers}"
+
+                poster_key = str(st.get("info_hash") or self._info_hash or "")
+                self.active_session_card.set_session(
+                    title=display_title,
+                    tooltip_title=tooltip_title,
+                    ep_label=ep_label,
+                    meta_text=meta_text,
+                    meta_color=meta_color,
+                    time_text=time_text,
+                    progress_pct=progress_pct,
+                    show_progress=show_progress,
+                    resume_btn_text=resume_btn_text,
+                    poster_path=poster_path_for_key(self.backend.store.data_dir, poster_key),
+                )
                 self.active_session_card.show()
                 if not was_visible:
                     self._refresh_history()
                 return
         elif self._source_kind == "local" and self._local_path is not None:
-            self.lbl_active_title.setText(self._local_path.name)
-            pos_v = self.mpv.position
-            dur_v = self.mpv.duration
-            pos_t = format_time(pos_v)
-            dur_t = format_time(dur_v)
-            self.lbl_active_meta.setStyleSheet(
-                "font-size: 11px; color: #38bdf8; border: none; background: transparent;"
-            )
-            self.lbl_active_meta.setText(f"Локальное видео  •  {pos_t} / {dur_t}")
+            raw_name = self._local_path.name
+            display_title, season, episode = pretty_title(raw_name)
+            ep_label = format_episode_label(season, episode)
+            pos_v = float(self.mpv.position or 0.0)
+            dur_v = float(self.mpv.duration or 0.0)
             if dur_v > 0:
-                pct = int(round(max(0.0, min(1.0, pos_v / dur_v)) * 100))
-                self.active_session_prog.setValue(max(2, pct) if pct > 0 else 0)
-                self.active_session_prog.setVisible(pct > 0)
+                progress_pct = int(round(max(0.0, min(1.0, pos_v / dur_v)) * 100))
+                time_text = f"{format_time(pos_v)} из {format_time(dur_v)}"
+                show_progress = True
             else:
-                self.active_session_prog.hide()
+                progress_pct = 0
+                time_text = format_time(pos_v) if pos_v >= 5.0 else ""
+                show_progress = False
+            resume_btn_text = f"Вернуться к {format_time(pos_v)}" if pos_v >= 5.0 else "Вернуться"
+            self.active_session_card.set_session(
+                title=display_title,
+                tooltip_title=str(self._local_path),
+                ep_label=ep_label,
+                meta_text="Локальное видео",
+                meta_color="#a4abb8",
+                time_text=time_text,
+                progress_pct=progress_pct,
+                show_progress=show_progress,
+                resume_btn_text=resume_btn_text,
+                poster_path=poster_path_for_key(self.backend.store.data_dir, self._source_key),
+            )
             self.active_session_card.show()
             if not was_visible:
                 self._refresh_history()
             return
-        self.active_session_prog.hide()
         self.active_session_card.hide()
         if was_visible:
             self._refresh_history()
@@ -865,7 +911,6 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
                 pass
         self._source_kind = ""
         self._reset_playback_state()
-        self.active_session_prog.hide()
         self.active_session_card.hide()
         self._refresh_history()
 
@@ -1143,6 +1188,26 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         if self._source_kind == "torrent":
             if not self._info_hash or self._active_file_index is None:
                 return
+            try:
+                st = self.backend.call_sync(self.backend.torrent.get_status) or {}
+            except Exception:
+                st = {}
+            ep_progress: float | None = None
+            if (
+                st.get("info_hash") == self._info_hash
+                and st.get("active_file_index") == self._active_file_index
+                and st.get("file_progress") is not None
+            ):
+                ep_progress = float(st["file_progress"])
+            elif self._active_file_progress is not None:
+                ep_progress = float(self._active_file_progress)
+            else:
+                for ep in self._episodes:
+                    if ep.get("file_index") == self._active_file_index and ep.get("progress") is not None:
+                        ep_progress = float(ep["progress"])
+                        break
+            episodes_list = st.get("episodes") or self._episodes
+            episodes_count = len(episodes_list) if episodes_list else None
             ep_name = None
             for ep in self._episodes:
                 if ep["file_index"] == self._active_file_index:
@@ -1158,6 +1223,8 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
                 audio_wish=self._audio_wish,
                 sub_wish=self._sub_wish,
                 completed=completed,
+                episode_progress=ep_progress,
+                episodes_count=episodes_count,
             )
         elif self._source_kind == "local" and self._local_path is not None and self._source_key:
             self.backend.store.update_progress(
@@ -1171,6 +1238,8 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
                 sub_wish=self._sub_wish,
                 completed=completed,
             )
+        if override_position is None and force_completed is None:
+            self._capture_poster_frame(force=False, wait=False)
 
     # --- Drag & Drop и горячие клавиши ---
 
@@ -1268,6 +1337,34 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
             if txt:
                 self.open_target(txt)
 
+    def _can_start_enter_continue(self) -> bool:
+        if self._mode != "start" or self._pending_magnet_pick is not None:
+            return False
+        if self.start_magnet_input.text().strip():
+            return False
+        fw = self.focusWidget() or QApplication.focusWidget()
+        w = fw
+        while w is not None and w is not self:
+            if isinstance(w, (QLineEdit, QAbstractButton, QAbstractItemView)):
+                return False
+            w = w.parentWidget()
+        if not self.active_session_card.isHidden() and self._has_active_session():
+            return True
+        if self._continue_entry_data is not None and not self.continue_card.isHidden():
+            return True
+        return False
+
+    def _trigger_start_enter_continue(self) -> bool:
+        if not self._can_start_enter_continue():
+            return False
+        if not self.active_session_card.isHidden() and self._has_active_session():
+            self._return_to_active_session()
+            return True
+        if self._continue_entry_data is not None and not self.continue_card.isHidden():
+            self._on_continue_card_play()
+            return True
+        return False
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         mods = event.modifiers()
@@ -1276,6 +1373,12 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
                 if self.start_magnet_input.text() or self.lbl_input_feedback.isVisible():
                     self.start_magnet_input.clear()
                     self._clear_start_input_feedback()
+                    event.accept()
+                    return
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
+                mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+            ):
+                if self._trigger_start_enter_continue():
                     event.accept()
                     return
             if key == Qt.Key.Key_V and (mods & Qt.KeyboardModifier.ControlModifier):
@@ -1355,10 +1458,29 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
         else:
             super().keyPressEvent(event)
 
+    def _shutdown_status_text(self) -> str:
+        try:
+            if self.backend.store.get_settings().get("cleanup_on_exit"):
+                return "Сохранение и очистка кэша…"
+        except Exception:
+            pass
+        if self._source_kind == "torrent":
+            return "Сохранение прогресса и данных раздачи…"
+        return "Завершение работы…"
+
     def closeEvent(self, event) -> None:
+        if self._shutting_down:
+            event.ignore()
+            return
+        self._shutting_down = True
+
         self._save_progress()
         _set_prevent_sleep(False)
         self._vol_save_timer.stop()
+        self._poll_timer.stop()
+        self._save_timer.stop()
+        self._resume_timer.stop()
+        self._next_ep_timer.stop()
         try:
             is_max = bool(self.isMaximized())
             geo = self.normalGeometry() if (is_max or self.isFullScreen()) else self.geometry()
@@ -1373,8 +1495,76 @@ class MainWindow(SourceOpenerMixin, HistoryPanelMixin, PlaybackControllerMixin, 
             )
         except Exception:
             pass
-        self._poll_timer.stop()
-        self._save_timer.stop()
-        self.mpv.stop()
-        self.backend.shutdown()
+
+        poster_target = self._prepare_poster_capture_path(force=True)
+        was_visible = self.isVisible()
+        center_pt = self.frameGeometry().center()
+        status_text = self._shutdown_status_text()
+        self.hide()
+
+        done_ev = threading.Event()
+        loop = QEventLoop(self)
+        self._shutdownFinished.connect(loop.quit, Qt.ConnectionType.QueuedConnection)
+
+        def _do_shutdown() -> None:
+            if poster_target is not None:
+                try:
+                    self.mpv.screenshot_to_file(str(poster_target), wait=True, timeout=0.8)
+                except Exception:
+                    pass
+            try:
+                self.mpv.stop()
+            except Exception:
+                pass
+            try:
+                self.backend.shutdown()
+            except Exception:
+                pass
+            finally:
+                done_ev.set()
+                self._shutdownFinished.emit()
+
+        threading.Thread(target=_do_shutdown, name="tvp_shutdown", daemon=True).start()
+
+        show_timer: QTimer | None = None
+        if was_visible:
+            show_timer = QTimer(self)
+            show_timer.setSingleShot(True)
+            show_timer.setInterval(150)
+
+            def _show_dialog() -> None:
+                if done_ev.is_set() or self._shutdown_dialog is not None:
+                    return
+                dlg = ShutdownDialog(status_text)
+                dlg.center_on(center_pt)
+                self._shutdown_dialog = dlg
+                dlg.show()
+
+            show_timer.timeout.connect(_show_dialog)
+            show_timer.start()
+
+        guard_timer = QTimer(self)
+        guard_timer.setSingleShot(True)
+        guard_timer.setInterval(12000)
+        guard_timer.timeout.connect(loop.quit)
+        guard_timer.start()
+
+        try:
+            if not done_ev.is_set():
+                loop.exec()
+        finally:
+            if show_timer is not None:
+                show_timer.stop()
+                show_timer.deleteLater()
+            guard_timer.stop()
+            guard_timer.deleteLater()
+            try:
+                self._shutdownFinished.disconnect(loop.quit)
+            except (TypeError, RuntimeError):
+                pass
+            if self._shutdown_dialog is not None:
+                self._shutdown_dialog.force_close()
+                self._shutdown_dialog.deleteLater()
+                self._shutdown_dialog = None
+
         super().closeEvent(event)

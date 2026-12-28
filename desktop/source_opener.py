@@ -16,6 +16,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
+from app import get_managed_cache_size
 from backend.state_store import compute_resume_position, local_history_key
 from backend.torrent_manager import (
     extract_info_hash_from_magnet,
@@ -31,6 +32,9 @@ from desktop.start_view import (
     _reveal_in_explorer,
     find_local_external_audio,
     format_bytes,
+    format_footer_cache_text,
+    format_footer_network_text,
+    format_magnet_wait_state,
 )
 
 logger = logging.getLogger("playtorr.ui")
@@ -274,30 +278,100 @@ class SourceOpenerMixin:
             pass
         _reveal_in_explorer(dl_dir)
 
-    def _refresh_start_footer(self) -> None:
-        if not hasattr(self, "lbl_footer_dir") or not hasattr(self, "lbl_footer_free"):
+    def _refresh_start_footer(self, recompute_cache: bool = True) -> None:
+        if not hasattr(self, "lbl_footer_cache") or not hasattr(self, "lbl_footer_net"):
             return
         dl_dir = self.backend.store.get_download_dir()
-        self.lbl_footer_dir.setText(f"Загрузки: {dl_dir}")
+        settings = self.backend.store.get_settings()
+        if hasattr(self, "btn_open_dl"):
+            self.btn_open_dl.setToolTip(str(dl_dir))
+        self.lbl_footer_cache.setToolTip(f"Папка загрузок: {dl_dir}")
+
+        free_bytes: int | None = None
         try:
             usage = shutil.disk_usage(dl_dir if dl_dir.exists() else dl_dir.parent)
             free_bytes = int(usage.free)
-            free_gb = free_bytes / (1024 ** 3)
-            self.lbl_footer_free.setText(f"Свободно: {format_bytes(free_bytes)}")
-            if free_gb < 5:
-                col = "#fb7185"
-            elif free_gb < 15:
-                col = "#fbbf24"
-            else:
-                col = "#cbd5e1"
-            self.lbl_footer_free.setStyleSheet(
-                f"font-size: 11px; font-weight: 600; color: {col}; border: none; background: transparent;"
-            )
         except OSError:
-            self.lbl_footer_free.setText("")
+            free_bytes = None
+
+        quota_gb = int(settings.get("cache_quota_gb", 0) or 0)
+        cache_text = format_footer_cache_text(self._footer_cache_bytes, quota_gb, free_bytes)
+        self.lbl_footer_cache.setText(cache_text)
+        if free_bytes is not None and free_bytes < 5 * (1024 ** 3):
+            col = "#fb7185"
+        else:
+            col = "#a4abb8"
+        self.lbl_footer_cache.setStyleSheet(
+            f"font-size: 11px; color: {col}; border: none; background: transparent;"
+        )
+
+        seeding_on = bool(settings.get("seeding_enabled", False))
+        net_iface = str(settings.get("network_interface") or "")
+        net_text = format_footer_network_text(seeding_on, net_iface)
+        self.lbl_footer_net.setText(net_text)
+        self.lbl_footer_net.setToolTip(
+            "Раздача после скачивания и выбранный сетевой интерфейс из настроек"
+        )
+
+        if recompute_cache:
+            self._footer_cache_req_id += 1
+            req_id = self._footer_cache_req_id
+
+            def _calc_footer_cache(rid: int = req_id) -> None:
+                try:
+                    size = get_managed_cache_size(
+                        self.backend.store,
+                        resume_dir=self.backend.torrent.resume_dir,
+                    )
+                except Exception:
+                    size = 0
+                try:
+                    self.footerCacheSizeReady.emit(rid, int(size))
+                except RuntimeError:
+                    pass
+
+            threading.Thread(
+                target=_calc_footer_cache,
+                name="footer_cache_size_calc",
+                daemon=True,
+            ).start()
+
+    def _on_footer_cache_size_ready(self, req_id: int, size: object) -> None:
+        if req_id != self._footer_cache_req_id:
+            return
+        self._footer_cache_bytes = max(0, int(size or 0))
+        self._refresh_start_footer(recompute_cache=False)
+
+    def _update_magnet_wait_card(self, st: dict[str, Any]) -> None:
+        pending = self._pending_magnet_pick
+        if pending is None:
+            return
+        elapsed = max(0.0, time.monotonic() - float(pending.get("started_at") or time.monotonic()))
+        meta_text, hint_text = format_magnet_wait_state(
+            st.get("num_peers", 0),
+            st.get("num_seeds", 0),
+            elapsed,
+            has_metadata=bool(st.get("has_metadata")),
+        )
+        if self._mode == "start":
+            self.lbl_magnet_wait_title.setText(st.get("name") or "Открытие magnet-ссылки…")
+            self.lbl_magnet_wait_meta.setText(meta_text)
+            if hasattr(self, "lbl_magnet_wait_hint"):
+                if hint_text:
+                    self.lbl_magnet_wait_hint.setText(hint_text)
+                    self.lbl_magnet_wait_hint.show()
+                else:
+                    self.lbl_magnet_wait_hint.clear()
+                    self.lbl_magnet_wait_hint.hide()
+            self.magnet_wait_card.show()
+        else:
+            self._set_buffer_text(meta_text)
 
     def _cancel_pending_magnet_pick(self, stop_torrent: bool = True) -> None:
         self._pending_magnet_pick = None
+        if hasattr(self, "lbl_magnet_wait_hint"):
+            self.lbl_magnet_wait_hint.clear()
+            self.lbl_magnet_wait_hint.hide()
         if hasattr(self, "magnet_wait_card"):
             self.magnet_wait_card.hide()
         if stop_torrent and self._source_kind == "torrent":
@@ -306,6 +380,9 @@ class SourceOpenerMixin:
     def _finish_pending_magnet_pick(self, st: dict[str, Any]) -> None:
         pending = self._pending_magnet_pick
         self._pending_magnet_pick = None
+        if hasattr(self, "lbl_magnet_wait_hint"):
+            self.lbl_magnet_wait_hint.clear()
+            self.lbl_magnet_wait_hint.hide()
         if hasattr(self, "magnet_wait_card"):
             self.magnet_wait_card.hide()
         if not pending:
@@ -342,6 +419,7 @@ class SourceOpenerMixin:
                 st.get("name") or "Magnet-раздача",
                 magnet_or_source=pending["magnet"],
                 source_kind="magnet",
+                episodes_count=len(eps) if eps else None,
             )
         if full_dl_indices:
             self.backend.call_sync(self.backend.torrent.set_full_download_files, full_dl_indices)
@@ -403,21 +481,19 @@ class SourceOpenerMixin:
                 "force_picker": force_picker,
                 "start_from_zero": start_from_zero,
                 "default_fi": saved_fi,
+                "started_at": time.monotonic(),
             }
             if st.get("has_metadata"):
                 self._finish_pending_magnet_pick(st)
                 return
-            wait_msg = f"Получение метаданных magnet…  Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
-            if self._mode == "player":
-                self._set_buffer_text(wait_msg)
-            else:
-                self.lbl_magnet_wait_title.setText(st.get("name") or "Получение метаданных magnet…")
-                self.lbl_magnet_wait_meta.setText(
-                    f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
-                )
-                self.magnet_wait_card.show()
+            if self._mode == "start" and hasattr(self, "active_session_card"):
+                self.active_session_card.hide()
+            self._update_magnet_wait_card(st)
         except Exception as exc:
             self._pending_magnet_pick = None
+            if hasattr(self, "lbl_magnet_wait_hint"):
+                self.lbl_magnet_wait_hint.clear()
+                self.lbl_magnet_wait_hint.hide()
             self.magnet_wait_card.hide()
             self._set_buffer_text("")
             self._source_kind = ""
@@ -488,12 +564,14 @@ class SourceOpenerMixin:
                 orig_src: str | None = str(path.resolve())
                 if path.resolve().parent == self.backend.store.torrents_dir:
                     orig_src = None
+                eps_meta = st.get("episodes") or (meta.get("episodes") if meta else []) or []
                 self.backend.store.update_progress(
                     self._info_hash,
                     st.get("name") or path.name,
                     magnet_or_source=orig_src,
                     source_kind="torrent_file",
                     torrent_file_path=str(saved_copy),
+                    episodes_count=len(eps_meta) if eps_meta else None,
                 )
         except Exception as exc:
             self._set_buffer_text("")

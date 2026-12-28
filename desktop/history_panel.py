@@ -20,11 +20,65 @@ from desktop.start_view import (
     HistoryItemWidget,
     _path_size_bytes,
     _reveal_in_explorer,
+    delete_poster_for_key,
     format_bytes,
     format_relative_time,
+    format_remaining_time,
     format_time,
+    poster_path_for_key,
 )
 from desktop.styles import MENU_QSS
+
+
+def _extract_item_episode_progress(item: dict[str, Any]) -> float | None:
+    """Извлекает долю скачанного для текущей серии из записи истории."""
+    raw = item.get("episode_progress")
+    if raw is None:
+        ep_fi = item.get("episode_file_index")
+        episodes = item.get("episodes")
+        if ep_fi is not None and isinstance(episodes, dict):
+            ep_rec = episodes.get(str(int(ep_fi)))
+            if isinstance(ep_rec, dict):
+                raw = ep_rec.get("episode_progress")
+    if raw is None:
+        return None
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except (TypeError, ValueError):
+        return None
+
+
+def build_history_status(
+    kind: str,
+    item: dict[str, Any],
+    has_managed_on_disk: bool,
+    disk_size_bytes: int,
+) -> tuple[str, str]:
+    """Возвращает (status_text, status_kind) для правой колонки карточки истории."""
+    if kind == "local":
+        return ("Ваш файл", "local")
+    if kind in ("magnet", "torrent_file"):
+        ep_progress = _extract_item_episode_progress(item)
+        if has_managed_on_disk:
+            # Размер папки раздачи не означает, что текущая серия скачана целиком
+            if ep_progress is None:
+                return ("", "")
+            pct = int(round(ep_progress * 100))
+            if ep_progress >= 0.995 or pct >= 100:
+                if disk_size_bytes > 0:
+                    return (f"✓ На диске · {format_bytes(disk_size_bytes)}", "on_disk")
+                return ("✓ На диске", "on_disk")
+            if pct > 0:
+                return (f"Скачано {pct}%", "partial")
+            return ("", "")
+        if (
+            bool(item.get("managed_path"))
+            or ("managed_path" in item and item.get("managed_path") is None)
+            or (ep_progress is not None)
+        ):
+            return ("Нет на диске", "missing")
+        return ("", "")
+    return ("", "")
 
 
 def build_history_entries(
@@ -78,6 +132,18 @@ def build_history_entries(
         else:
             ep_label = format_episode_label(season, episode)
 
+        episodes_count: int | None = None
+        raw_ec = item.get("episodes_count")
+        if raw_ec is not None:
+            try:
+                ec_int = int(raw_ec)
+                if ec_int > 1:
+                    episodes_count = ec_int
+            except (TypeError, ValueError):
+                episodes_count = None
+        if ep_label and episode is not None and episodes_count is not None:
+            ep_label = f"{ep_label} из {episodes_count}"
+
         pos_val = item.get("position_sec")
         dur_val = item.get("duration_sec")
         is_done = bool(item.get("completed") or is_position_completed(pos_val, dur_val))
@@ -89,7 +155,7 @@ def build_history_entries(
             p_f = float(pos_val)
             if dur_val and float(dur_val) > 0:
                 d_f = float(dur_val)
-                pos_txt = f"{format_time(p_f)} / {format_time(d_f)}"
+                pos_txt = format_remaining_time(p_f, d_f)
                 progress_pct = int(round(max(0.0, min(1.0, p_f / d_f)) * 100))
             else:
                 pos_txt = format_time(p_f)
@@ -98,17 +164,23 @@ def build_history_entries(
 
         disk_size_bytes = 0
         managed_p_str = item.get("managed_path")
-        if kind in ("magnet", "torrent_file") and managed_p_str and get_disk_size is not None:
-            mp = Path(str(managed_p_str))
-            if mp.exists():
-                disk_size_bytes = get_disk_size(mp)
+        has_managed_on_disk = bool(
+            kind in ("magnet", "torrent_file") and managed_p_str and Path(str(managed_p_str)).exists()
+        )
+        if has_managed_on_disk and get_disk_size is not None:
+            disk_size_bytes = get_disk_size(Path(str(managed_p_str)))
+
+        status_text, status_kind = build_history_status(
+            kind=kind,
+            item=item,
+            has_managed_on_disk=has_managed_on_disk,
+            disk_size_bytes=disk_size_bytes,
+        )
 
         tooltip_title = f"{raw_title}\n{raw_ep}" if (raw_ep and raw_ep != raw_title) else raw_title
 
         sub_parts = [p for p in (ep_label, pos_txt) if p]
-        if disk_size_bytes > 0:
-            sub_parts.append(format_bytes(disk_size_bytes))
-        subtitle = "  •  ".join(sub_parts)
+        subtitle = " · ".join(sub_parts)
         ent: dict[str, Any] = {
             "item": item,
             "kind": kind,
@@ -120,6 +192,9 @@ def build_history_entries(
             "ep_label": ep_label,
             "pos_txt": pos_txt,
             "subtitle": subtitle,
+            "status_text": status_text,
+            "status_kind": status_kind,
+            "episodes_count": episodes_count,
             "is_done": is_done,
             "has_resume": has_resume,
             "progress_pct": progress_pct,
@@ -152,7 +227,7 @@ def build_history_entries(
         if latest["pos_txt"]:
             sub_parts.append(latest["pos_txt"])
         sub_parts.append(f"{len(group_items)} сер.")
-        latest["subtitle"] = "  •  ".join(sub_parts)
+        latest["subtitle"] = " · ".join(sub_parts)
         latest["grouped_local_keys"] = [
             str(e["item"].get("info_hash") or "") for e in group_items if e["item"].get("info_hash")
         ]
@@ -288,6 +363,10 @@ class HistoryPanelMixin:
                 show_progress=show_progress,
                 continue_btn_text=continue_btn_text,
                 show_episodes=show_episodes,
+                poster_path=poster_path_for_key(
+                    self.backend.store.data_dir,
+                    str(c_item.get("info_hash") or ""),
+                ),
             )
             self._continue_entry_data = c_payload
             self._continue_episodes_folder = local_folder_str
@@ -298,7 +377,22 @@ class HistoryPanelMixin:
             if hasattr(self, "continue_card"):
                 self.continue_card.hide()
 
-        recent_entries = [e for e in entries if e is not continue_ent]
+        active_key = (
+            self._current_history_key().strip().lower()
+            if has_active_session and hasattr(self, "_current_history_key")
+            else ""
+        )
+
+        def _is_active_entry(ent: dict[str, Any]) -> bool:
+            if not active_key:
+                return False
+            ent_key = str(ent["item"].get("info_hash") or "").strip().lower()
+            if ent_key == active_key:
+                return True
+            grouped = {str(k).strip().lower() for k in (ent.get("grouped_local_keys") or [])}
+            return active_key in grouped
+
+        recent_entries = [e for e in entries if e is not continue_ent and not _is_active_entry(e)]
         total_all = len(entries)
         recent_count = len(recent_entries)
         filter_kind = self._history_filter_kind
@@ -341,6 +435,8 @@ class HistoryPanelMixin:
                 progress_pct=progress_pct,
                 is_completed=is_done,
                 tooltip_title=tooltip_title,
+                status_text=ent.get("status_text", ""),
+                status_kind=ent.get("status_kind", ""),
                 on_select=lambda _li=li: self.history_list.setCurrentItem(_li),
                 on_open=lambda _li=li: self._on_history_clicked(_li),
                 on_menu=lambda gpos, _li=li: self._open_history_menu(_li, gpos),
@@ -353,7 +449,7 @@ class HistoryPanelMixin:
         if hasattr(self, "history_empty_card"):
             self.history_empty_card.setVisible(total_all == 0)
         if hasattr(self, "history_filter_bar"):
-            self.history_filter_bar.setVisible(total_all >= 5 or filter_active)
+            self.history_filter_bar.setVisible(total_all >= 10 or filter_active)
         no_matches = (recent_count > 0) and (len(filtered) == 0)
         if hasattr(self, "history_no_matches_lbl"):
             self.history_no_matches_lbl.setVisible(no_matches)
@@ -528,6 +624,7 @@ class HistoryPanelMixin:
         removed = None
         for rem_key in keys_to_remove:
             r = self.backend.store.remove_history_entry(rem_key)
+            delete_poster_for_key(self.backend.store.data_dir, rem_key)
             if r is not None:
                 removed = r
         removed = removed or data

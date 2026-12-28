@@ -54,6 +54,10 @@ QPushButton:hover {
 QPushButton:pressed {
     background: rgba(255,255,255,0.04);
 }
+QPushButton:focus {
+    border-color: #5ab0ff;
+    outline: none;
+}
 QPushButton:disabled {
     color: #5a606c;
     background: transparent;
@@ -76,6 +80,10 @@ QPushButton#primaryBtn:pressed {
     background: #469de8;
     border-color: #469de8;
 }
+QPushButton#primaryBtn:focus {
+    border: 2px solid #f2f4f8;
+    outline: none;
+}
 QPushButton#actionTileBtn {
     background: rgba(255,255,255,0.05);
     border: 1px solid #2a2e36;
@@ -92,6 +100,11 @@ QPushButton#actionTileBtn:hover {
 }
 QPushButton#actionTileBtn:pressed {
     background: rgba(255,255,255,0.04);
+}
+QPushButton#actionTileBtn:focus {
+    border-color: #5ab0ff;
+    background: rgba(90,176,255,0.10);
+    outline: none;
 }
 QPushButton#filterChip {
     background: rgba(255,255,255,0.05);
@@ -113,6 +126,10 @@ QPushButton#filterChip:checked {
     border-color: rgba(56,189,248,0.55);
     color: #e0f2fe;
 }
+QPushButton#filterChip:focus {
+    border-color: #5ab0ff;
+    outline: none;
+}
 QPushButton#dangerBtn {
     background: rgba(239,68,68,0.12);
     border: 1px solid rgba(239,68,68,0.34);
@@ -123,6 +140,10 @@ QPushButton#dangerBtn:hover {
     background: rgba(239,68,68,0.22);
     border-color: rgba(239,68,68,0.58);
     color: #fee2e2;
+}
+QPushButton#dangerBtn:focus {
+    border-color: #f87171;
+    outline: none;
 }
 QPushButton#iconBtn {
     background: transparent;
@@ -141,6 +162,11 @@ QPushButton#iconBtn:hover {
 QPushButton#iconBtn:pressed {
     background: rgba(255,255,255,0.06);
 }
+QPushButton#iconBtn:focus {
+    border-color: #5ab0ff;
+    background: rgba(90,176,255,0.12);
+    outline: none;
+}
 QPushButton#iconBtn:disabled {
     background: transparent;
     border-color: transparent;
@@ -154,6 +180,15 @@ QFrame#continueCard {
     background: #16181d;
     border: 1px solid #2a2e36;
     border-radius: 14px;
+}
+QFrame#emptyDropZone {
+    background: #16181d;
+    border: 2px dashed #2a2e36;
+    border-radius: 14px;
+}
+QFrame#emptyDropZone:hover {
+    background: #191c22;
+    border-color: rgba(90, 176, 255, 0.55);
 }
 QProgressBar#continueProg {
     background: rgba(255,255,255,0.12);
@@ -172,6 +207,10 @@ QListWidget {
     border: none;
     outline: none;
     padding: 2px;
+}
+QListWidget#historyList:focus {
+    border: 1px solid rgba(90,176,255,0.55);
+    border-radius: 10px;
 }
 QListWidget#historyList::item {
     background: #14161a;

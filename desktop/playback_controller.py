@@ -29,10 +29,14 @@ from desktop.start_view import (
     _set_prevent_sleep,
     format_bytes,
     format_time,
+    poster_path_for_key,
 )
 from desktop.styles import MENU_QSS
 
 logger = logging.getLogger("playtorr.ui")
+
+POSTER_MIN_POSITION_SEC = 5.0
+POSTER_CAPTURE_INTERVAL_SEC = 60.0
 
 
 class PlaybackControllerMixin:
@@ -50,11 +54,7 @@ class PlaybackControllerMixin:
             elif st.get("has_metadata"):
                 self._finish_pending_magnet_pick(st)
             else:
-                meta_text = f"Пиры: {st.get('num_peers', 0)} / Сиды: {st.get('num_seeds', 0)}"
-                if self._mode == "start":
-                    self.lbl_magnet_wait_meta.setText(meta_text)
-                else:
-                    self._set_buffer_text(f"Получение метаданных magnet…  {meta_text}")
+                self._update_magnet_wait_card(st)
             return
         if self._mode == "start":
             self._refresh_active_session_banner()
@@ -82,6 +82,8 @@ class PlaybackControllerMixin:
 
         self._episodes = st.get("episodes") or []
         ep_idx = st.get("active_episode_index")
+        if st.get("active_file_index") == self._active_file_index and st.get("file_progress") is not None:
+            self._active_file_progress = max(0.0, min(1.0, float(st["file_progress"])))
         ranges = st.get("downloaded_ranges") or []
         if st.get("active_file_index") is not None and self.mpv.duration > 0:
             ranges = self.backend.call_sync(
@@ -110,6 +112,11 @@ class PlaybackControllerMixin:
             self._info_hash = ih
             self._active_episode_index = ep_idx
             self._active_file_index = f_idx
+            self._active_file_progress = (
+                max(0.0, min(1.0, float(st["file_progress"])))
+                if st.get("file_progress") is not None
+                else None
+            )
             self._last_loaded_key = load_key
             self._source_key = load_key
             self._file_loaded_for_key = ""
@@ -310,8 +317,63 @@ class PlaybackControllerMixin:
             return
         self.mpv.show_osd_text(text)
 
+    def _current_history_key(self) -> str:
+        if self._source_kind == "torrent" and self._info_hash:
+            return str(self._info_hash)
+        if self._source_kind == "local" and self._source_key:
+            return str(self._source_key)
+        return ""
+
+    def _prepare_poster_capture_path(self, force: bool = False) -> Path | None:
+        if not self._mpv_started or self._mode != "player":
+            return None
+        if not self._source_key or self._file_loaded_for_key != self._source_key:
+            return None
+        if self._pending_resume_sec is not None:
+            return None
+        if float(self.mpv.position or 0.0) < POSTER_MIN_POSITION_SEC:
+            return None
+        history_key = self._current_history_key()
+        if not history_key:
+            return None
+        if (
+            not force
+            and self._last_poster_capture_key == self._source_key
+            and (time.monotonic() - self._last_poster_capture_at) < POSTER_CAPTURE_INTERVAL_SEC
+        ):
+            return None
+        out_path = poster_path_for_key(self.backend.store.data_dir, history_key)
+        if out_path is None:
+            return None
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.debug("Не удалось создать папку постеров %s: %s", out_path.parent, exc)
+            return None
+        return out_path
+
+    def _capture_poster_frame(
+        self,
+        force: bool = False,
+        wait: bool = False,
+        timeout: float = 0.8,
+    ) -> bool:
+        out_path = self._prepare_poster_capture_path(force=force)
+        if out_path is None:
+            return False
+        try:
+            self.mpv.screenshot_to_file(str(out_path), wait=wait, timeout=timeout)
+            self._last_poster_capture_at = time.monotonic()
+            self._last_poster_capture_key = self._source_key
+            return True
+        except Exception as exc:
+            logger.debug("Не удалось сохранить кадр постера: %s", exc)
+            return False
+
     def _on_pause_changed(self, paused: bool) -> None:
         _set_prevent_sleep(self._mode == "player" and not paused)
+        if paused:
+            self._capture_poster_frame(force=True, wait=False)
 
     def _on_buffering(self, buffering: bool) -> None:
         self._is_buffering = bool(buffering)

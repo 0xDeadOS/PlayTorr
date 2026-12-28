@@ -680,6 +680,7 @@ class StateStore:
                     "position_sec": entry.get("position_sec"),
                     "duration_sec": entry.get("duration_sec"),
                     "completed": bool(entry.get("completed", False)),
+                    "episode_progress": entry.get("episode_progress"),
                     "updated_at": entry.get("updated_at"),
                 }
             return None
@@ -719,6 +720,8 @@ class StateStore:
         audio_wish: dict[str, Any] | None = None,
         sub_wish: dict[str, Any] | str | None = None,
         completed: bool | None = None,
+        episode_progress: float | None = None,
+        episodes_count: int | None = None,
     ) -> dict[str, Any]:
         key = _normalize_history_key(info_hash)
         now = time.time()
@@ -750,11 +753,30 @@ class StateStore:
             if sub_wish is not None:
                 existing["sub_wish"] = sub_wish
 
+            if episodes_count is not None:
+                try:
+                    ec_val = int(episodes_count)
+                except (TypeError, ValueError):
+                    ec_val = 0
+                if ec_val > 0:
+                    existing["episodes_count"] = ec_val
+
+            clamped_ep_prog: float | None = None
+            if episode_progress is not None:
+                try:
+                    clamped_ep_prog = round(max(0.0, min(1.0, float(episode_progress))), 4)
+                except (TypeError, ValueError):
+                    clamped_ep_prog = None
+
             # Перед перезаписью верхнеуровневого указателя сохраняем предыдущую серию в episodes
             # (важно для миграции старых записей state.json без поля episodes)
             prev_ep_idx = existing.get("episode_file_index")
             prev_pos = existing.get("position_sec")
-            if prev_ep_idx is not None and (prev_pos is not None or existing.get("completed") is not None):
+            if prev_ep_idx is not None and (
+                prev_pos is not None
+                or existing.get("completed") is not None
+                or existing.get("episode_progress") is not None
+            ):
                 raw_prev_eps = existing.get("episodes")
                 prev_eps = dict(raw_prev_eps) if isinstance(raw_prev_eps, dict) else {}
                 prev_key = str(int(prev_ep_idx))
@@ -771,8 +793,28 @@ class StateStore:
                         migrated["duration_sec"] = existing.get("duration_sec")
                     if existing.get("completed") is not None:
                         migrated["completed"] = bool(existing.get("completed"))
+                    if existing.get("episode_progress") is not None:
+                        migrated["episode_progress"] = existing.get("episode_progress")
                     prev_eps[prev_key] = migrated
                     existing["episodes"] = prev_eps
+
+            # При смене серии без явного episode_progress не переносим долю скачанного от старой серии
+            if (
+                prev_ep_idx is not None
+                and episode_file_index is not None
+                and int(prev_ep_idx) != int(episode_file_index)
+                and clamped_ep_prog is None
+            ):
+                raw_eps_cur = existing.get("episodes")
+                new_ep_rec = (
+                    raw_eps_cur.get(str(int(episode_file_index)))
+                    if isinstance(raw_eps_cur, dict)
+                    else None
+                )
+                if isinstance(new_ep_rec, dict) and new_ep_rec.get("episode_progress") is not None:
+                    existing["episode_progress"] = new_ep_rec["episode_progress"]
+                else:
+                    existing.pop("episode_progress", None)
 
             # Обновляем верхнеуровневый указатель на последнюю серию и позицию
             if episode_file_index is not None:
@@ -783,6 +825,8 @@ class StateStore:
                 existing["position_sec"] = max(0.0, round(float(position_sec), 2))
             if duration_sec is not None and duration_sec > 0:
                 existing["duration_sec"] = round(float(duration_sec), 2)
+            if clamped_ep_prog is not None:
+                existing["episode_progress"] = clamped_ep_prog
 
             resolved_completed = completed
             if resolved_completed is None and position_sec is not None:
@@ -792,7 +836,12 @@ class StateStore:
                 existing["completed"] = bool(resolved_completed)
 
             # Отдельный прогресс по каждой серии внутри раздачи
-            if episode_file_index is not None and (position_sec is not None or resolved_completed is not None or episode_name is not None):
+            if episode_file_index is not None and (
+                position_sec is not None
+                or resolved_completed is not None
+                or episode_name is not None
+                or clamped_ep_prog is not None
+            ):
                 raw_episodes = existing.get("episodes")
                 episodes = dict(raw_episodes) if isinstance(raw_episodes, dict) else {}
                 ep_key = str(int(episode_file_index))
@@ -806,6 +855,8 @@ class StateStore:
                     ep_data["duration_sec"] = round(float(duration_sec), 2)
                 if resolved_completed is not None:
                     ep_data["completed"] = bool(resolved_completed)
+                if clamped_ep_prog is not None:
+                    ep_data["episode_progress"] = clamped_ep_prog
                 ep_data["updated_at"] = now
                 episodes[ep_key] = ep_data
                 existing["episodes"] = episodes

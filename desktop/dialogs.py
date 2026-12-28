@@ -319,8 +319,8 @@ class EpisodePickerDialog(QDialog):
 class SettingsDialog(QDialog):
     """Окно настроек папки загрузок, раздачи (seeding) и очистки кэша."""
 
-    cacheSizeReady = Signal(int)
-    cacheCleared = Signal(int, str)
+    cacheSizeReady = Signal(object)
+    cacheCleared = Signal(object, str)
 
     def __init__(self, backend: EmbeddedBackendServer, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -585,8 +585,8 @@ class SettingsDialog(QDialog):
 
         threading.Thread(target=_calc, name="cache_size_calc", daemon=True).start()
 
-    def _on_cache_size_ready(self, size: int) -> None:
-        self._last_cache_size_bytes = max(0, int(size))
+    def _on_cache_size_ready(self, size: object) -> None:
+        self._last_cache_size_bytes = max(0, int(size or 0))
         self.cache_lbl.setText(format_bytes(self._last_cache_size_bytes))
         self._update_quota_bar()
 
@@ -629,7 +629,7 @@ class SettingsDialog(QDialog):
 
             threading.Thread(target=_do_clear, name="cache_clear_worker", daemon=True).start()
 
-    def _on_cache_cleared(self, freed: int, err: str) -> None:
+    def _on_cache_cleared(self, freed: object, err: str) -> None:
         self.btn_clear.setEnabled(True)
         self.btn_save.setEnabled(True)
         self.btn_cancel.setEnabled(True)
@@ -637,7 +637,7 @@ class SettingsDialog(QDialog):
         if err:
             QMessageBox.warning(self, "Ошибка очистки", err)
         else:
-            QMessageBox.information(self, "Готово", f"Кэш очищен. Освобождено: {format_bytes(freed)}")
+            QMessageBox.information(self, "Готово", f"Кэш очищен. Освобождено: {format_bytes(int(freed or 0))}")
 
     def _sync_assoc_buttons(self) -> None:
         if not hasattr(self, "btn_assoc_register") or not hasattr(self, "btn_assoc_remove"):

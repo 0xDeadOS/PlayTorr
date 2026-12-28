@@ -258,8 +258,14 @@ def test_ui_geometry_and_icons() -> None:
         assert win.history_empty_card.isVisible() or not win.history_section.isVisible(), (
             "При пустой истории должна скрываться history_section и показываться history_empty_card"
         )
-        assert "Свободно:" in win.lbl_footer_free.text(), (
-            f"Футер должен показывать свободное место на диске, получено: '{win.lbl_footer_free.text()}'"
+        assert "Кэш:" in win.lbl_footer_cache.text() and "свободно" in win.lbl_footer_cache.text(), (
+            f"Футер должен показывать кэш и свободное место на диске, получено: '{win.lbl_footer_cache.text()}'"
+        )
+        assert "Раздача" in win.lbl_footer_net.text(), (
+            f"Футер должен показывать состояние раздачи и интерфейс, получено: '{win.lbl_footer_net.text()}'"
+        )
+        assert str(backend.store.get_download_dir()) in win.btn_open_dl.toolTip(), (
+            f"Путь папки загрузок должен быть в подсказке кнопки открытия папки, получено: '{win.btn_open_dl.toolTip()}'"
         )
 
         (work_dir / "movie_done").mkdir(parents=True, exist_ok=True)
@@ -700,11 +706,18 @@ def test_auto_resume_and_history() -> None:
             assert abs(loaded_calls[-1][1] - 95.0) < 0.01
             assert "01:35" in win._osc_resume_text, f"Ожидалось 01:35 в _osc_resume_text, получено: '{win._osc_resume_text}'"
 
-            # История должна содержать и .torrent, и локальное видео
+            # История должна содержать и .torrent, и локальное видео (в активной карточке или списке)
+            win._mode = "start"
+            win._refresh_active_session_banner()
             win._refresh_history()
             labels = [win.history_list.item(i).text() for i in range(win.history_list.count())]
-            assert any("Series" in lb for lb in labels), f"Нет .torrent в истории: {labels}"
-            assert any("Movie" in lb and "Movie.mkv" not in lb for lb in labels), f"Нет локального файла (без .mkv) в истории: {labels}"
+            all_titles = labels + (
+                [win.active_session_card.lbl_title.text()] if not win.active_session_card.isHidden() else []
+            )
+            assert any("Series" in lb for lb in all_titles), f"Нет .torrent в истории: {all_titles}"
+            assert any("Movie" in lb and "Movie.mkv" not in lb for lb in all_titles), (
+                f"Нет локального файла (без .mkv) в истории: {all_titles}"
+            )
 
             # Проверка единого брендинга PlayTorr
             assert win.windowTitle() == "PlayTorr", f"Ожидался заголовок PlayTorr, получено: {win.windowTitle()}"
@@ -739,7 +752,7 @@ def test_auto_resume_and_history() -> None:
                 f"Локальный сериал должен группироваться в одну карточку: {g_labels}"
             )
 
-            # Добавляем ещё записей до >= 5 и проверяем видимость поиска и чипов фильтра
+            # Добавляем ещё записей: при < 10 history_filter_bar скрыт, при >= 10 виден
             for idx_m in range(3):
                 backend.store.update_progress(
                     f"{idx_m + 1:040d}",
@@ -749,8 +762,20 @@ def test_auto_resume_and_history() -> None:
                     magnet_or_source=f"magnet:?xt=urn:btih:{idx_m + 1:040d}",
                     source_kind="magnet",
                 )
+            win._stop_active_session(save_progress=False)
             win._refresh_history()
-            assert not win.history_filter_bar.isHidden(), "history_filter_bar должен быть виден при >= 5 записях"
+            assert win.history_filter_bar.isHidden(), "history_filter_bar должен быть скрыт при < 10 записях"
+            for idx_m in range(3, 8):
+                backend.store.update_progress(
+                    f"{idx_m + 1:040d}",
+                    f"MagnetRelease{idx_m}",
+                    position_sec=10.0,
+                    duration_sec=600.0,
+                    magnet_or_source=f"magnet:?xt=urn:btih:{idx_m + 1:040d}",
+                    source_kind="magnet",
+                )
+            win._refresh_history()
+            assert not win.history_filter_bar.isHidden(), "history_filter_bar должен быть виден при >= 10 записях"
             win._history_filter_buttons["local"].setChecked(True)
             app.processEvents()
             f_local = [win.history_list.item(i).text() for i in range(win.history_list.count())]
